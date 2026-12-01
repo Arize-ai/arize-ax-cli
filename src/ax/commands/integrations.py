@@ -1,40 +1,40 @@
 """Integration management commands (LLM and agent)."""
 
+import json
 from collections.abc import Callable
-from typing import Annotated, Any, TypeVar, cast
+from typing import (
+    Annotated,
+    Any,
+    TypedDict,
+    TypeVar,
+    Unpack,
+)
 
 import typer
+from arize import ApiException, Problem
 from arize.integrations.types import (
     AgentIntegration,
     CreateAgentRequestPresetInput,
-    CreateAnthropicConfig,
     CreateAwsBedrockAuth,
-    CreateAwsBedrockConfig,
-    CreateCloudflareConfig,
-    CreateCustomConfig,
-    CreateDeepSeekConfig,
-    CreateFireworksConfig,
-    CreateGeminiConfig,
-    CreateLiteLlmConfig,
-    CreateLlmConfig,
-    CreateNvidiaNimConfig,
-    CreateOpenAiConfig,
-    CreatePerplexityConfig,
-    CreateTogetherAiConfig,
-    CreateTypeSafeAiConfig,
-    CreateVertexAiConfig,
-    IntegrationScoping,
+    CreateCustomAuth,
+    IntegrationScopingRequest,
     IntegrationType,
+    IntegrationValidationError,
     LlmIntegration,
     LlmIntegrationProvider,
     UpdateAgentRequestPresetInput,
 )
 from pydantic import ValidationError as PydanticValidationError
+from typer.core import TyperGroup, TyperOption
 
 from ax.core.client_factory import make_client
 from ax.core.decorators import handle_errors
 from ax.core.error_formatter import format_validation_error
-from ax.core.exceptions import APIError, UsageError
+from ax.core.exceptions import (
+    APIError,
+    APIResponseError,
+    UsageError,
+)
 from ax.core.output import output_data
 from ax.utils.console import (
     confirm,
@@ -86,8 +86,15 @@ HeadersOpt = Annotated[
         "--headers",
         help=(
             "Custom headers as a JSON object or path to a JSON file, "
-            "e.g. '{\"X-Api-Key\": \"secret\"}'. Pass 'null' to clear."
+            'e.g. \'{"X-Api-Key": "secret"}\'.'
         ),
+    ),
+]
+ClearableHeadersOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--headers",
+        help="Replacement headers as a JSON object or JSON file. Pass 'null' to clear.",
     ),
 ]
 OutputOpt = Annotated[
@@ -104,14 +111,143 @@ VerboseOpt = Annotated[
 ]
 
 
+CreateNameOpt = Annotated[
+    str,
+    typer.Option(
+        "--name",
+        "-n",
+        help="Integration name (must be unique within the account)",
+    ),
+]
+NewNameOpt = Annotated[
+    str | None,
+    typer.Option("--name", "-n", help="New integration name"),
+]
+ApiKeyOpt = Annotated[
+    str,
+    typer.Option("--api-key", help="API key (write-only)"),
+]
+OptionalApiKeyOpt = Annotated[
+    str | None,
+    typer.Option("--api-key", help="API key (write-only)"),
+]
+ClearApiKeyOpt = Annotated[
+    bool,
+    typer.Option("--clear-api-key", help="Remove the stored API key"),
+]
+BaseUrlOpt = Annotated[
+    str,
+    typer.Option("--base-url", help="Endpoint URL (HTTPS)"),
+]
+OptionalBaseUrlOpt = Annotated[
+    str | None,
+    typer.Option("--base-url", help="Endpoint URL (HTTPS)"),
+]
+ClearBaseUrlOpt = Annotated[
+    bool,
+    typer.Option(
+        "--clear-base-url", help="Use the provider's default endpoint"
+    ),
+]
+ModelNamesOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--model-name", help="Custom model name (repeat for multiple)"
+    ),
+]
+DefaultModelsOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--enable-default-models/--no-enable-default-models",
+        help="Enable Arize's default model catalog",
+    ),
+]
+FunctionCallingOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--function-calling-enabled/--no-function-calling-enabled",
+        help="Enable function/tool calling",
+    ),
+]
+BedrockAuthOpt = Annotated[
+    str,
+    typer.Option(
+        "--auth",
+        help="AWS Bedrock auth as a JSON object or path to a JSON file",
+    ),
+]
+OptionalBedrockAuthOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--auth",
+        help="Replacement AWS Bedrock auth as a JSON object or path to a JSON file",
+    ),
+]
+CustomAuthOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--auth",
+        help=(
+            "Custom auth as a JSON object or path to a JSON file. "
+            "Replaces all stored auth on update. Use either this or --api-key."
+        ),
+    ),
+]
+ProjectIdOpt = Annotated[
+    str,
+    typer.Option("--gcp-project-id", help="GCP project ID"),
+]
+OptionalProjectIdOpt = Annotated[
+    str | None,
+    typer.Option("--gcp-project-id", help="GCP project ID"),
+]
+LocationOpt = Annotated[
+    str,
+    typer.Option("--gcp-location", help="GCP region"),
+]
+OptionalLocationOpt = Annotated[
+    str | None,
+    typer.Option("--gcp-location", help="GCP region"),
+]
+ProjectAccessLabelOpt = Annotated[
+    str,
+    typer.Option(
+        "--project-access-label", help="Vertex AI project-access label"
+    ),
+]
+OptionalProjectAccessLabelOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--project-access-label", help="Vertex AI project-access label"
+    ),
+]
+AccountIdOpt = Annotated[
+    str,
+    typer.Option("--account-id", help="32-character Cloudflare account ID"),
+]
+OptionalAccountIdOpt = Annotated[
+    str | None,
+    typer.Option("--account-id", help="32-character Cloudflare account ID"),
+]
+
+
 # ---------------------------------------------------------------------------
 # JSON parsing helpers
 # ---------------------------------------------------------------------------
 
 
-def _parse_json_object(value: str, option: str) -> dict[str, Any]:
+def _parse_json_object(
+    value: str, option: str, *, sensitive: bool = False
+) -> dict[str, Any]:
     """Parse a JSON option and require a top-level object."""
-    parsed = load_json(value)
+    try:
+        parsed = load_json(value)
+    except (typer.BadParameter, OSError, ValueError):
+        if not sensitive:
+            raise
+        raise typer.BadParameter(
+            f"{option} must be a JSON object or path to a readable JSON file"
+        ) from None
     if not isinstance(parsed, dict):
         raise typer.BadParameter(f"{option} must be a JSON object")
     return parsed
@@ -149,14 +285,15 @@ def _from_dict(
     return result
 
 
-def _parse_scopings(value: str | None) -> list[IntegrationScoping] | None:
-    """Parse the --scopings option into typed IntegrationScoping models."""
+def _parse_scopings(
+    value: str | None,
+) -> list[IntegrationScopingRequest] | None:
+    """Parse --scopings into the SDK's integration write models."""
     if value is None:
         return None
-    items = _parse_json_array(value, "--scopings")
     return [
-        _from_dict(IntegrationScoping.from_dict, item, "scoping")
-        for item in items
+        _from_dict(IntegrationScopingRequest.from_dict, item, "scoping")
+        for item in _parse_json_array(value, "--scopings")
     ]
 
 
@@ -164,10 +301,7 @@ def _parse_headers(value: str | None) -> dict[str, str] | None:
     """Parse the --headers option; the literal ``null`` clears (returns None)."""
     if value is None or value.strip().lower() == "null":
         return None
-    parsed = load_json(value)
-    if not isinstance(parsed, dict):
-        raise typer.BadParameter("--headers must be a JSON object or null")
-    return parsed
+    return _parse_json_object(value, "--headers", sensitive=True)
 
 
 def _parse_request_presets(
@@ -180,17 +314,14 @@ def _parse_request_presets(
 
 def _parse_bedrock_auth(value: str) -> CreateAwsBedrockAuth:
     """Parse the --auth option into the AWS Bedrock auth oneOf."""
-    obj = _parse_json_object(value, "--auth")
+    obj = _parse_json_object(value, "--auth", sensitive=True)
     return _from_dict(CreateAwsBedrockAuth.from_dict, obj, "auth")
 
 
-def _require_provider_flag(
-    value: _T | None, flag: str, provider: LlmIntegrationProvider
-) -> _T:
-    """Return a provider-required flag value or fail cleanly when missing."""
-    if value is None:
-        raise UsageError(f"{flag} is required for provider {provider.value}")
-    return value
+def _parse_custom_auth(value: str) -> CreateCustomAuth:
+    """Parse the --auth option into the Custom auth oneOf."""
+    obj = _parse_json_object(value, "--auth", sensitive=True)
+    return _from_dict(CreateCustomAuth.from_dict, obj, "auth")
 
 
 # ---------------------------------------------------------------------------
@@ -338,355 +469,125 @@ create_app = typer.Typer(
 app.add_typer(create_app)
 
 
-def _build_create_llm_config(
-    *,
-    provider: LlmIntegrationProvider,
-    api_key: str | None,
-    base_url: str | None,
-    model_names: list[str] | None,
-    enable_default_models: bool | None,
-    function_calling_enabled: bool | None,
-    headers: dict[str, str] | None,
-    auth: CreateAwsBedrockAuth | None,
-    project_id: str | None,
-    location: str | None,
-    project_access_label: str | None,
-    account_id: str | None,
-) -> CreateLlmConfig:
-    """Build the provider-specific create config from individual flags.
+class _CreateLlmGroup(TyperGroup):
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:  # noqa: ANN401
+        if (
+            args
+            and not ctx.resilient_parsing
+            and args[0] not in self.commands
+            and any(arg.partition("=")[0] == "--provider" for arg in args)
+        ):
+            raise typer.BadParameter(
+                "Select the provider with `ax integrations create llm <provider>`.",
+                ctx=ctx,
+            )
+        return super().parse_args(ctx, args)
 
-    Required flags are validated per provider so a missing one surfaces as a
-    clean usage error instead of a generated pydantic dump.
-    """
-    provider_value = provider.value
-    if (
-        account_id is not None
-        and provider is not LlmIntegrationProvider.CLOUDFLARE
-    ):
-        raise UsageError("--account-id is only valid for provider CLOUDFLARE")
-    fc: dict[str, Any] = (
-        {}
-        if function_calling_enabled is None
-        else {"is_function_calling_enabled": function_calling_enabled}
-    )
-    dm: dict[str, Any] = (
-        {}
-        if enable_default_models is None
-        else {"is_default_models_enabled": enable_default_models}
-    )
 
-    inner: (
-        CreateOpenAiConfig
-        | CreateAnthropicConfig
-        | CreateGeminiConfig
-        | CreateAwsBedrockConfig
-        | CreateCustomConfig
-        | CreateVertexAiConfig
-        | CreateNvidiaNimConfig
-        | CreateLiteLlmConfig
-        | CreateFireworksConfig
-        | CreateTogetherAiConfig
-        | CreateDeepSeekConfig
-        | CreateTypeSafeAiConfig
-        | CreatePerplexityConfig
-        | CreateCloudflareConfig
-    )
+create_llm_app = typer.Typer(
+    name="llm",
+    cls=_CreateLlmGroup,
+    help="Create an LLM integration for a provider",
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["--help", "-h"]},
+)
+create_app.add_typer(create_llm_app)
 
+
+class _LlmCliFields(TypedDict, total=False):
+    name: str | None
+    scopings: str | None
+    headers: str | None
+    auth: CreateAwsBedrockAuth | CreateCustomAuth | None
+    api_key: str | None
+    base_url: str | None
+    model_names: list[str] | None
+    is_default_models_enabled: bool | None
+    function_calling_enabled: bool | None
+    project_id: str | None
+    location: str | None
+    project_access_label: str | None
+    account_id: str | None
+
+
+def _llm_fields(**fields: Unpack[_LlmCliFields]) -> dict[str, object]:
+    """Omit unspecified options and parse the structured options for the SDK."""
+    scopings = fields.pop("scopings", None)
+    headers = fields.pop("headers", None)
+    provided: dict[str, object] = {
+        key: value for key, value in fields.items() if value is not None
+    }
+    if scopings is not None:
+        provided["scopings"] = _parse_scopings(scopings)
+    if headers is not None:
+        provided["headers"] = _parse_headers(headers)
+    return provided
+
+
+def _is_provider_mismatch(exc: ApiException) -> bool:
+    """Identify the validation error returned for a provider mismatch."""
+    if exc.status != 422:
+        return False
+    # The API uses the same problem type for every validation error.
+    detail = "provider is immutable"
+    if isinstance(exc.data, Problem):
+        return exc.data.detail == detail
     try:
-        if provider is LlmIntegrationProvider.OPEN_AI:
-            inner = CreateOpenAiConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                **fc,
-            )
-        elif provider is LlmIntegrationProvider.ANTHROPIC:
-            inner = CreateAnthropicConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                **fc,
-            )
-        elif provider is LlmIntegrationProvider.GEMINI:
-            inner = CreateGeminiConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                **fc,
-            )
-        elif provider is LlmIntegrationProvider.AWS_BEDROCK:
-            inner = CreateAwsBedrockConfig(
-                provider=provider_value,
-                auth=_require_provider_flag(auth, "--auth", provider),
-                model_names=model_names,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.CUSTOM:
-            inner = CreateCustomConfig(
-                provider=provider_value,
-                base_url=_require_provider_flag(
-                    base_url, "--base-url", provider
-                ),
-                api_key=api_key,
-                headers=headers,
-                model_names=model_names,
-                **fc,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.VERTEX_AI:
-            inner = CreateVertexAiConfig(
-                provider=provider_value,
-                project_id=_require_provider_flag(
-                    project_id, "--gcp-project-id", provider
-                ),
-                location=_require_provider_flag(
-                    location, "--gcp-location", provider
-                ),
-                project_access_label=_require_provider_flag(
-                    project_access_label, "--project-access-label", provider
-                ),
-            )
-        elif provider is LlmIntegrationProvider.NVIDIA_NIM:
-            # Every connection field is optional for NVIDIA NIM.
-            inner = CreateNvidiaNimConfig(
-                provider=provider_value,
-                base_url=base_url,
-                api_key=api_key,
-                headers=headers,
-                model_names=model_names,
-                **fc,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.LITELLM:
-            inner = CreateLiteLlmConfig(
-                provider=provider_value,
-                base_url=_require_provider_flag(
-                    base_url, "--base-url", provider
-                ),
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                headers=headers,
-                model_names=model_names,
-                **fc,
-            )
-        elif provider is LlmIntegrationProvider.FIREWORKS:
-            inner = CreateFireworksConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                model_names=model_names,
-                **fc,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.TOGETHER_AI:
-            inner = CreateTogetherAiConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                model_names=model_names,
-                **fc,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.DEEP_SEEK:
-            inner = CreateDeepSeekConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                model_names=model_names,
-                **fc,
-                **dm,
-            )
-        elif provider is LlmIntegrationProvider.TYPE_SAFE_AI:
-            inner = CreateTypeSafeAiConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-            )
-        elif provider is LlmIntegrationProvider.PERPLEXITY:
-            inner = CreatePerplexityConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-            )
-        elif provider is LlmIntegrationProvider.CLOUDFLARE:
-            inner = CreateCloudflareConfig(
-                provider=provider_value,
-                api_key=_require_provider_flag(api_key, "--api-key", provider),
-                account_id=_require_provider_flag(
-                    account_id, "--account-id", provider
-                ),
-            )
-        else:
-            # Fail loudly rather than silently misroute a provider variant
-            # added to the SDK enum after this command was written.
-            raise UsageError(f"Unsupported provider: {provider.value}")
-    except PydanticValidationError as exc:
-        raise UsageError(
-            f"Invalid LLM config: {format_validation_error(exc)}"
-        ) from exc
-
-    return CreateLlmConfig(actual_instance=inner)
+        body = json.loads(exc.body or "")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("detail") == detail
 
 
-@create_app.command("llm")
-@handle_errors
-def create_llm_integration(
-    name: Annotated[
-        str,
-        typer.Option(
-            "--name",
-            "-n",
-            help="Integration name (must be unique within the account)",
-        ),
-    ],
-    provider: Annotated[
-        LlmIntegrationProvider,
-        typer.Option(
-            "--provider",
-            help="Model provider",
-        ),
-    ],
-    api_key: Annotated[
-        str | None,
-        typer.Option(
-            "--api-key",
-            help=(
-                "API key (write-only). Required for OPEN_AI, ANTHROPIC, "
-                "GEMINI, LITELLM, FIREWORKS, TOGETHER_AI, DEEP_SEEK, "
-                "TYPE_SAFE_AI, PERPLEXITY, and CLOUDFLARE (a Cloudflare API "
-                "token); "
-                "optional for CUSTOM and NVIDIA_NIM"
-            ),
-        ),
-    ] = None,
-    base_url: Annotated[
-        str | None,
-        typer.Option(
-            "--base-url",
-            help=(
-                "Endpoint URL (HTTPS). Required for CUSTOM and LITELLM; "
-                "optional for NVIDIA_NIM"
-            ),
-        ),
-    ] = None,
-    model_names: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--model-name",
-            help=(
-                "Custom model name (repeat for multiple). "
-                "AWS_BEDROCK, CUSTOM, NVIDIA_NIM, LITELLM, FIREWORKS, "
-                "TOGETHER_AI, and DEEP_SEEK only"
-            ),
-        ),
-    ] = None,
-    enable_default_models: Annotated[
-        bool | None,
-        typer.Option(
-            "--enable-default-models/--no-enable-default-models",
-            help=(
-                "Enable Arize's default model catalog. "
-                "AWS_BEDROCK, CUSTOM, NVIDIA_NIM, FIREWORKS, TOGETHER_AI, "
-                "and DEEP_SEEK only"
-            ),
-        ),
-    ] = None,
-    function_calling_enabled: Annotated[
-        bool | None,
-        typer.Option(
-            "--function-calling-enabled/--no-function-calling-enabled",
-            help=(
-                "Enable function/tool calling. Not valid for AWS_BEDROCK "
-                "or VERTEX_AI"
-            ),
-        ),
-    ] = None,
-    headers: HeadersOpt = None,
-    auth: Annotated[
-        str | None,
-        typer.Option(
-            "--auth",
-            help=(
-                "AWS Bedrock auth as a JSON object or path to a JSON file "
-                "(required for AWS_BEDROCK), "
-                'e.g. \'{"auth_type": "DEFAULT", "role_arn": "arn:..."}\''
-            ),
-        ),
-    ] = None,
-    project_id: Annotated[
-        str | None,
-        typer.Option(
-            "--gcp-project-id", help="GCP project ID (VERTEX_AI only)"
-        ),
-    ] = None,
-    location: Annotated[
-        str | None,
-        typer.Option("--gcp-location", help="GCP region (VERTEX_AI only)"),
-    ] = None,
-    project_access_label: Annotated[
-        str | None,
-        typer.Option(
-            "--project-access-label",
-            help="Vertex AI project-access label (VERTEX_AI only)",
-        ),
-    ] = None,
-    account_id: Annotated[
-        str | None,
-        typer.Option(
-            "--account-id",
-            help="32-character Cloudflare account ID (CLOUDFLARE only)",
-        ),
-    ] = None,
-    scopings: ScopingsOpt = None,
-    output: OutputOpt = "",
-    verbose: VerboseOpt = False,
+def _submit_llm(
+    method_name: str,
+    *,
+    action: str,
+    progress: str,
+    success: str,
+    output: str,
+    verbose: bool,
+    fields: dict[str, object],
 ) -> None:
-    """Create an LLM integration.
-
-    Provider-specific requirements:
-
-    - OPEN_AI / ANTHROPIC / GEMINI: --api-key
-    - AWS_BEDROCK: --auth
-    - CUSTOM: --base-url
-    - VERTEX_AI: --gcp-project-id, --gcp-location, --project-access-label
-    - NVIDIA_NIM: none (needs at least one model source: --model-name or
-      --enable-default-models)
-    - LITELLM: --base-url, --api-key
-    - FIREWORKS / TOGETHER_AI / DEEP_SEEK: --api-key
-    - TYPE_SAFE_AI / PERPLEXITY: --api-key (Decision Judge only)
-    - CLOUDFLARE: --api-key, --account-id (Decision Judge only)
-    """
-    parsed_headers = _parse_headers(headers) if headers is not None else None
-    parsed_auth = _parse_bedrock_auth(auth) if auth is not None else None
-    config_obj = _build_create_llm_config(
-        provider=provider,
-        api_key=api_key,
-        base_url=base_url,
-        model_names=model_names,
-        enable_default_models=enable_default_models,
-        function_calling_enabled=function_calling_enabled,
-        headers=parsed_headers,
-        auth=parsed_auth,
-        project_id=project_id,
-        location=location,
-        project_access_label=project_access_label,
-        account_id=account_id,
-    )
-    parsed_scopings = _parse_scopings(scopings)
-
+    """Run the provider-specific SDK method and format its result or error."""
     setup_logging(verbose)
     client, config = make_client()
-
     output_format, output_file = parse_output_option(
         output if output else config.output.format
     )
 
+    submit = getattr(client.integrations, method_name)
+
     try:
-        with spinner(
-            "Creating integration",
-            success_msg="Integration created successfully",
-        ):
-            integration = client.integrations.create_llm(
-                name=name,
-                config=config_obj,
-                # IntegrationScopingRequest is not exported from
-                # arize.integrations.types in the pinned SDK; pydantic
-                # coerces the IntegrationScoping models we build.
-                scopings=cast("Any", parsed_scopings),
-            )
-    except Exception as e:
-        raise APIError(f"Failed to create integration: {e}") from e
+        with spinner(progress, success_msg=success):
+            integration = submit(**fields)
+    except ApiException as exc:
+        if action == "update" and _is_provider_mismatch(exc):
+            raise UsageError(
+                "This integration uses a different provider. Run "
+                "`ax integrations get <integration> --type LLM --output json` "
+                "to find it, then use that provider subcommand."
+            ) from None
+        raise APIError(f"Failed to {action} integration: {exc}") from exc
+    except IntegrationValidationError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, PydanticValidationError):
+            raise UsageError(
+                f"Invalid LLM config: {format_validation_error(cause)}"
+            ) from exc
+        raise UsageError(str(exc)) from exc
+    except PydanticValidationError as exc:
+        raise APIResponseError(
+            f"Failed to {action} integration: {format_validation_error(exc)}"
+        ) from exc
+    except ValueError as exc:
+        detail = str(exc)
+        # HTTP header validation can include the raw authentication value.
+        if detail.startswith("Invalid header value"):
+            detail = "Invalid request header value"
+        raise APIError(f"Failed to {action} integration: {detail}") from exc
+    except Exception as exc:
+        raise APIError(f"Failed to {action} integration: {exc}") from exc
     else:
         output_data(
             integration,
@@ -695,17 +596,394 @@ def create_llm_integration(
         )
 
 
+def _create_llm(
+    method_name: str,
+    integration_name: str,
+    *,
+    output: str,
+    verbose: bool,
+    **fields: Unpack[_LlmCliFields],
+) -> None:
+    fields["name"] = integration_name
+    _submit_llm(
+        method_name,
+        action="create",
+        progress="Creating integration",
+        success="Integration created successfully",
+        output=output,
+        verbose=verbose,
+        fields=_llm_fields(**fields),
+    )
+
+
+@create_llm_app.command("openai")
+@handle_errors
+def create_openai_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create an OpenAI LLM integration."""
+    _create_llm(
+        "create_openai_llm_integration",
+        name,
+        api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("anthropic")
+@handle_errors
+def create_anthropic_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    base_url: OptionalBaseUrlOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create an Anthropic LLM integration."""
+    _create_llm(
+        "create_anthropic_llm_integration",
+        name,
+        api_key=api_key,
+        base_url=base_url,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("gemini")
+@handle_errors
+def create_gemini_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Gemini LLM integration."""
+    _create_llm(
+        "create_gemini_llm_integration",
+        name,
+        api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("aws-bedrock")
+@handle_errors
+def create_aws_bedrock_llm(
+    name: CreateNameOpt,
+    auth: BedrockAuthOpt,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create an AWS Bedrock LLM integration.
+
+    Provide --model-name or enable the default model catalog.
+    """
+    _create_llm(
+        "create_aws_bedrock_llm_integration",
+        name,
+        auth=_parse_bedrock_auth(auth),
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("custom")
+@handle_errors
+def create_custom_llm(
+    name: CreateNameOpt,
+    base_url: BaseUrlOpt,
+    api_key: OptionalApiKeyOpt = None,
+    auth: CustomAuthOpt = None,
+    headers: HeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a custom LLM integration.
+
+    Provide --model-name or enable the default model catalog.
+    """
+    _create_llm(
+        "create_custom_llm_integration",
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        auth=_parse_custom_auth(auth) if auth is not None else None,
+        headers=headers,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("vertex-ai")
+@handle_errors
+def create_vertex_ai_llm(
+    name: CreateNameOpt,
+    project_id: ProjectIdOpt,
+    location: LocationOpt,
+    project_access_label: ProjectAccessLabelOpt,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Vertex AI LLM integration."""
+    _create_llm(
+        "create_vertex_ai_llm_integration",
+        name,
+        project_id=project_id,
+        location=location,
+        project_access_label=project_access_label,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("nvidia-nim")
+@handle_errors
+def create_nvidia_nim_llm(
+    name: CreateNameOpt,
+    base_url: OptionalBaseUrlOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    headers: HeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a NVIDIA NIM LLM integration.
+
+    Provide --model-name or enable the default model catalog.
+    """
+    _create_llm(
+        "create_nvidia_nim_llm_integration",
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        headers=headers,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("litellm")
+@handle_errors
+def create_litellm_llm(
+    name: CreateNameOpt,
+    base_url: BaseUrlOpt,
+    api_key: ApiKeyOpt,
+    headers: HeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a LiteLLM LLM integration."""
+    _create_llm(
+        "create_litellm_llm_integration",
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        headers=headers,
+        model_names=model_names,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("fireworks")
+@handle_errors
+def create_fireworks_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Fireworks AI LLM integration."""
+    _create_llm(
+        "create_fireworks_llm_integration",
+        name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("together-ai")
+@handle_errors
+def create_together_ai_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Together AI LLM integration."""
+    _create_llm(
+        "create_together_ai_llm_integration",
+        name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("deepseek")
+@handle_errors
+def create_deepseek_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a DeepSeek LLM integration."""
+    _create_llm(
+        "create_deepseek_llm_integration",
+        name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("typesafe-ai")
+@handle_errors
+def create_typesafe_ai_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a TypeSafe AI LLM integration.
+
+    Used by Decision Judge evaluators.
+    """
+    _create_llm(
+        "create_typesafe_ai_llm_integration",
+        name,
+        api_key=api_key,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("perplexity")
+@handle_errors
+def create_perplexity_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Perplexity LLM integration.
+
+    Used by Decision Judge evaluators.
+    """
+    _create_llm(
+        "create_perplexity_llm_integration",
+        name,
+        api_key=api_key,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("cloudflare")
+@handle_errors
+def create_cloudflare_llm(
+    name: CreateNameOpt,
+    api_key: ApiKeyOpt,
+    account_id: AccountIdOpt,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a Cloudflare LLM integration.
+
+    Used by Decision Judge evaluators.
+    """
+    _create_llm(
+        "create_cloudflare_llm_integration",
+        name,
+        api_key=api_key,
+        account_id=account_id,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
 @create_app.command("agent")
 @handle_errors
 def create_agent_integration(
-    name: Annotated[
-        str,
-        typer.Option(
-            "--name",
-            "-n",
-            help="Integration name (must be unique within the account)",
-        ),
-    ],
+    name: CreateNameOpt,
     endpoint: Annotated[
         str,
         typer.Option(
@@ -776,8 +1054,7 @@ def create_agent_integration(
                 description=description,
                 headers=parsed_headers,
                 request_presets=parsed_presets,
-                # See create_llm note: scopings are coerced by pydantic.
-                scopings=cast("Any", parsed_scopings),
+                scopings=parsed_scopings,
             )
     except Exception as e:
         raise APIError(f"Failed to create integration: {e}") from e
@@ -818,156 +1095,511 @@ def _emit_updated(
     )
 
 
-@update_app.command("llm")
+_UPDATE_LLM_PROVIDER_HINT = (
+    "Select the integration's provider with "
+    "`ax integrations update llm <provider> <integration>`."
+)
+
+
+class _UpdateLlmGroup(TyperGroup):
+    def _has_target(self, args: list[str]) -> bool:
+        options_with_values = {
+            option
+            for command in self.commands.values()
+            for parameter in command.params
+            if isinstance(parameter, TyperOption) and not parameter.is_flag
+            for option in parameter.opts
+        }
+        remaining = iter(args)
+        for argument in remaining:
+            if argument == "--":
+                return next(remaining, None) is not None
+            if argument in options_with_values:
+                next(remaining, None)
+            elif not argument.startswith("-"):
+                return True
+        return False
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:  # noqa: ANN401
+        if args and not ctx.resilient_parsing:
+            first, *rest = args
+            if first not in ("--help", "-h", "--") and (
+                first.startswith("-")
+                or (first not in self.commands and not self._has_target(rest))
+            ):
+                raise typer.BadParameter(_UPDATE_LLM_PROVIDER_HINT, ctx=ctx)
+        return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: Any) -> object:  # noqa: ANN401
+        try:
+            return super().invoke(ctx)
+        except typer.BadParameter as exc:
+            if exc.param is not None and exc.param.name == "name_or_id":
+                raise typer.BadParameter(
+                    _UPDATE_LLM_PROVIDER_HINT, ctx=exc.ctx or ctx
+                ) from exc
+            raise
+
+
+update_llm_app = typer.Typer(
+    name="llm",
+    cls=_UpdateLlmGroup,
+    help="Update an LLM integration for a provider",
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["--help", "-h"]},
+)
+update_app.add_typer(update_llm_app)
+
+
+def _update_llm(
+    method_name: str,
+    name_or_id: str,
+    space: str | None,
+    *,
+    output: str,
+    verbose: bool,
+    clear_api_key: bool = False,
+    clear_base_url: bool = False,
+    **fields: Unpack[_LlmCliFields],
+) -> None:
+    config = _llm_fields(**fields)
+    for field, clear in (
+        ("api_key", clear_api_key),
+        ("base_url", clear_base_url),
+    ):
+        if clear:
+            if field in config:
+                option = field.replace("_", "-")
+                raise UsageError(f"Use either --{option} or --clear-{option}.")
+            config[field] = None
+    _submit_llm(
+        method_name,
+        action="update",
+        progress="Updating integration",
+        success="Integration updated successfully",
+        output=output,
+        verbose=verbose,
+        fields={"integration": name_or_id, "space": space} | config,
+    )
+
+
+@update_llm_app.command("openai")
 @handle_errors
-def update_llm_integration(
+def update_openai_llm(
     name_or_id: NameOrIdArg,
     space: SpaceOpt = None,
-    new_name: Annotated[
-        str | None,
-        typer.Option("--name", "-n", help="New integration name"),
-    ] = None,
-    api_key: Annotated[
-        str | None,
-        typer.Option(
-            "--api-key",
-            help=(
-                "Rotate the API key. Not valid for AWS_BEDROCK "
-                "(use --auth) or VERTEX_AI"
-            ),
-        ),
-    ] = None,
-    function_calling_enabled: Annotated[
-        bool | None,
-        typer.Option(
-            "--function-calling-enabled/--no-function-calling-enabled",
-            help=(
-                "Enable function/tool calling (omit to leave unchanged). "
-                "Not valid for AWS_BEDROCK or VERTEX_AI"
-            ),
-        ),
-    ] = None,
-    auth: Annotated[
-        str | None,
-        typer.Option(
-            "--auth",
-            help=(
-                "Replacement AWS Bedrock auth as a JSON object or path to a "
-                "JSON file (AWS_BEDROCK only)"
-            ),
-        ),
-    ] = None,
-    base_url: Annotated[
-        str | None,
-        typer.Option(
-            "--base-url",
-            help="New endpoint URL (CUSTOM and NVIDIA_NIM only)",
-        ),
-    ] = None,
-    headers: HeadersOpt = None,
-    enable_default_models: Annotated[
-        bool | None,
-        typer.Option(
-            "--enable-default-models/--no-enable-default-models",
-            help=(
-                "Toggle Arize's default model catalog (omit to leave "
-                "unchanged). AWS_BEDROCK, CUSTOM, and NVIDIA_NIM only"
-            ),
-        ),
-    ] = None,
-    model_names: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--model-name",
-            help=(
-                "Replacement custom model name (repeat for multiple). "
-                "AWS_BEDROCK, CUSTOM, and NVIDIA_NIM only"
-            ),
-        ),
-    ] = None,
-    project_id: Annotated[
-        str | None,
-        typer.Option("--gcp-project-id", help="New GCP project ID (VERTEX_AI)"),
-    ] = None,
-    location: Annotated[
-        str | None,
-        typer.Option("--gcp-location", help="New GCP region (VERTEX_AI)"),
-    ] = None,
-    project_access_label: Annotated[
-        str | None,
-        typer.Option(
-            "--project-access-label",
-            help="New Vertex AI project-access label (VERTEX_AI)",
-        ),
-    ] = None,
-    account_id: Annotated[
-        str | None,
-        typer.Option(
-            "--account-id",
-            help="New 32-character Cloudflare account ID (CLOUDFLARE only)",
-        ),
-    ] = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
     scopings: ScopingsOpt = None,
     output: OutputOpt = "",
     verbose: VerboseOpt = False,
 ) -> None:
-    """Update an LLM integration by name or ID.
+    """Update an OpenAI LLM integration."""
+    _update_llm(
+        "update_openai_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
 
-    Only the fields you pass are changed; omitted fields are left unchanged.
-    The provider is immutable. Config fields are provider-conditional; the
-    server rejects fields that do not apply to the stored provider.
+
+@update_llm_app.command("anthropic")
+@handle_errors
+def update_anthropic_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    base_url: OptionalBaseUrlOpt = None,
+    clear_base_url: ClearBaseUrlOpt = False,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update an Anthropic LLM integration."""
+    _update_llm(
+        "update_anthropic_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        base_url=base_url,
+        clear_base_url=clear_base_url,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("gemini")
+@handle_errors
+def update_gemini_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Gemini LLM integration."""
+    _update_llm(
+        "update_gemini_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("aws-bedrock")
+@handle_errors
+def update_aws_bedrock_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    auth: OptionalBedrockAuthOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update an AWS Bedrock LLM integration."""
+    _update_llm(
+        "update_aws_bedrock_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        auth=_parse_bedrock_auth(auth) if auth is not None else None,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("custom")
+@handle_errors
+def update_custom_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    base_url: OptionalBaseUrlOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    clear_api_key: ClearApiKeyOpt = False,
+    auth: CustomAuthOpt = None,
+    headers: ClearableHeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a custom LLM integration."""
+    _update_llm(
+        "update_custom_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        base_url=base_url,
+        api_key=api_key,
+        clear_api_key=clear_api_key,
+        auth=_parse_custom_auth(auth) if auth is not None else None,
+        headers=headers,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("vertex-ai")
+@handle_errors
+def update_vertex_ai_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    project_id: OptionalProjectIdOpt = None,
+    location: OptionalLocationOpt = None,
+    project_access_label: OptionalProjectAccessLabelOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Vertex AI LLM integration."""
+    _update_llm(
+        "update_vertex_ai_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        project_id=project_id,
+        location=location,
+        project_access_label=project_access_label,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("nvidia-nim")
+@handle_errors
+def update_nvidia_nim_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    base_url: OptionalBaseUrlOpt = None,
+    clear_base_url: ClearBaseUrlOpt = False,
+    api_key: OptionalApiKeyOpt = None,
+    clear_api_key: ClearApiKeyOpt = False,
+    headers: ClearableHeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a NVIDIA NIM LLM integration."""
+    _update_llm(
+        "update_nvidia_nim_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        base_url=base_url,
+        clear_base_url=clear_base_url,
+        api_key=api_key,
+        clear_api_key=clear_api_key,
+        headers=headers,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("litellm")
+@handle_errors
+def update_litellm_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    base_url: OptionalBaseUrlOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    headers: ClearableHeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a LiteLLM LLM integration."""
+    _update_llm(
+        "update_litellm_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        base_url=base_url,
+        api_key=api_key,
+        headers=headers,
+        model_names=model_names,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("fireworks")
+@handle_errors
+def update_fireworks_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Fireworks AI LLM integration."""
+    _update_llm(
+        "update_fireworks_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("together-ai")
+@handle_errors
+def update_together_ai_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Together AI LLM integration."""
+    _update_llm(
+        "update_together_ai_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("deepseek")
+@handle_errors
+def update_deepseek_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a DeepSeek LLM integration."""
+    _update_llm(
+        "update_deepseek_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("typesafe-ai")
+@handle_errors
+def update_typesafe_ai_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a TypeSafe AI LLM integration.
+
+    Used by Decision Judge evaluators.
     """
-    kwargs: dict[str, Any] = {}
-    if new_name is not None:
-        kwargs["name"] = new_name
-    if api_key is not None:
-        kwargs["api_key"] = api_key
-    if function_calling_enabled is not None:
-        kwargs["function_calling_enabled"] = function_calling_enabled
-    if auth is not None:
-        kwargs["auth"] = _parse_bedrock_auth(auth)
-    if base_url is not None:
-        kwargs["base_url"] = base_url
-    if headers is not None:
-        kwargs["headers"] = _parse_headers(headers)
-    if enable_default_models is not None:
-        kwargs["is_default_models_enabled"] = enable_default_models
-    if model_names is not None:
-        kwargs["model_names"] = model_names
-    if project_id is not None:
-        kwargs["project_id"] = project_id
-    if location is not None:
-        kwargs["location"] = location
-    if project_access_label is not None:
-        kwargs["project_access_label"] = project_access_label
-    if account_id is not None:
-        kwargs["account_id"] = account_id
-    if scopings is not None:
-        kwargs["scopings"] = _parse_scopings(scopings)
+    _update_llm(
+        "update_typesafe_ai_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
 
-    if not kwargs:
-        raise UsageError(
-            "Provide at least one field to update "
-            "(--name, --scopings, or a config field)."
-        )
 
-    setup_logging(verbose)
-    client, config = make_client()
+@update_llm_app.command("perplexity")
+@handle_errors
+def update_perplexity_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Perplexity LLM integration.
 
-    try:
-        with spinner(
-            "Updating integration",
-            success_msg="Integration updated successfully",
-        ):
-            integration = client.integrations.update_llm(
-                integration=name_or_id,
-                space=space,
-                **kwargs,
-            )
-    except Exception as e:
-        raise APIError(f"Failed to update integration: {e}") from e
-    else:
-        _emit_updated(integration, output, config.output.format)
+    Used by Decision Judge evaluators.
+    """
+    _update_llm(
+        "update_perplexity_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("cloudflare")
+@handle_errors
+def update_cloudflare_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    account_id: OptionalAccountIdOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update a Cloudflare LLM integration.
+
+    Used by Decision Judge evaluators.
+    """
+    _update_llm(
+        "update_cloudflare_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        api_key=api_key,
+        account_id=account_id,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
 
 
 @update_app.command("agent")
@@ -975,10 +1607,7 @@ def update_llm_integration(
 def update_agent_integration(
     name_or_id: NameOrIdArg,
     space: SpaceOpt = None,
-    new_name: Annotated[
-        str | None,
-        typer.Option("--name", "-n", help="New integration name"),
-    ] = None,
+    new_name: NewNameOpt = None,
     description: Annotated[
         str | None,
         typer.Option("--description", help="New description"),
@@ -997,7 +1626,7 @@ def update_agent_integration(
             ),
         ),
     ] = None,
-    headers: HeadersOpt = None,
+    headers: ClearableHeadersOpt = None,
     request_presets: Annotated[
         str | None,
         typer.Option(

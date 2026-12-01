@@ -1111,7 +1111,7 @@ def list_runs(
         RunStatus | None,
         typer.Option(
             "--status",
-            help="Filter by run status: PENDING, RUNNING, COMPLETED, FAILED, CANCELLED",
+            help="Filter by run status: PENDING, RUNNING, COMPLETED, FAILED, CANCELLED, PARTIAL_COMPLETED",
         ),
     ] = None,
     limit: Annotated[
@@ -1274,7 +1274,7 @@ def wait_for_run(
         typer.Option("--verbose", "-v", help="Enable verbose logs"),
     ] = False,
 ) -> None:
-    """Wait for a task run to reach a terminal state (COMPLETED, FAILED, or CANCELLED)."""
+    """Wait for a task run to reach a terminal state (COMPLETED, FAILED, CANCELLED, or PARTIAL_COMPLETED)."""
     setup_logging(verbose)
     client, config = make_client()
 

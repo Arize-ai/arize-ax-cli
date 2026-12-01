@@ -1,35 +1,27 @@
 """Tests for integrations CLI commands."""
 
 import json
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from arize import ApiException
+from arize.integrations.client import IntegrationsClient
 from arize.integrations.types import (
-    CreateAnthropicConfig,
+    AgentIntegration,
     CreateAwsBedrockAuth,
-    CreateAwsBedrockConfig,
-    CreateCloudflareConfig,
-    CreateCustomConfig,
-    CreateDeepSeekConfig,
-    CreateFireworksConfig,
-    CreateLiteLlmConfig,
-    CreateLlmConfig,
-    CreateNvidiaNimConfig,
-    CreateOpenAiConfig,
-    CreatePerplexityConfig,
-    CreateTogetherAiConfig,
-    CreateTypeSafeAiConfig,
-    CreateVertexAiConfig,
-    IntegrationScoping,
     IntegrationType,
     LlmIntegrationProvider,
     UpdateAgentRequestPresetInput,
 )
+from pydantic import ValidationError
 from typer.testing import CliRunner, Result
 
 from ax.cli import app
 
-runner = CliRunner()
+# Typer treats GitHub Actions as a terminal even when CliRunner captures output.
+runner = CliRunner(env={"TERM": "dumb"})
 
 # ---------------------------------------------------------------------------
 # Helpers to build realistic SDK response objects
@@ -93,6 +85,20 @@ def _invoke(
         ),
     ):
         return runner.invoke(app, args, input=cli_input)
+
+
+@pytest.fixture
+def integration_api(mock_client: MagicMock) -> MagicMock:
+    """Run real SDK validation against a mock REST transport."""
+    with patch("arize._generated.api_client.IntegrationsApi") as api:
+        mock_client.integrations = IntegrationsClient(
+            sdk_config=MagicMock(), generated_client=MagicMock()
+        )
+    transport = api.return_value
+    transport.list_integrations.side_effect = AssertionError(
+        "Invalid update reached name lookup"
+    )
+    return transport
 
 
 # ---------------------------------------------------------------------------
@@ -286,678 +292,490 @@ class TestGetIntegration:
 # ---------------------------------------------------------------------------
 
 
+_API_KEY_ARGS = ["--api-key", "test-key"]
+_MODEL_ARGS = [
+    "--model-name",
+    "model-a",
+    "--model-name",
+    "model-b",
+    "--no-enable-default-models",
+]
+_MODEL_FIELDS = {
+    "model_names": ["model-a", "model-b"],
+    "is_default_models_enabled": False,
+}
+_FUNCTION_OPTION = "--no-function-calling-enabled"
+_VERTEX_ARGS = [
+    "--gcp-project-id",
+    "project",
+    "--gcp-location",
+    "us-central1",
+    "--project-access-label",
+    "arize",
+]
+_VERTEX_FIELDS = {
+    "project_id": "project",
+    "location": "us-central1",
+    "project_access_label": "arize",
+}
+_BASE_URL = "https://models.example.com"
+_BEDROCK_AUTH = {
+    "auth_type": "DEFAULT",
+    "role_arn": "arn:aws:iam::123:role/arize",
+}
+_REQUIRED_API_KEY_PROVIDERS = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "litellm",
+    "fireworks",
+    "together-ai",
+    "deepseek",
+    "typesafe-ai",
+    "perplexity",
+    "cloudflare",
+]
+
+
 class TestCreateLlmIntegration:
-    """Tests for `ax integrations create llm`."""
-
-    def test_create_llm_builds_provider_config(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that flags build the provider config oneOf."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-openai",
-                "--provider",
-                "OPEN_AI",
-                "--api-key",
-                "sk-test",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        mock_client.integrations.create_llm.assert_called_once_with(
-            name="my-openai",
-            config=CreateLlmConfig(
-                actual_instance=CreateOpenAiConfig(
-                    provider="OPEN_AI", api_key="sk-test"
-                )
-            ),
-            scopings=None,
-        )
-
-    def test_create_llm_function_calling_flag(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that --no-function-calling-enabled reaches the config."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-anthropic",
-                "--provider",
-                "ANTHROPIC",
-                "--api-key",
-                "sk-test",
-                "--no-function-calling-enabled",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateAnthropicConfig(
-                provider="ANTHROPIC",
-                api_key="sk-test",
-                is_function_calling_enabled=False,
-            )
-        )
-
-    def test_create_llm_custom_provider(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that CUSTOM builds the config from --base-url and --headers."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-custom",
-                "--provider",
-                "CUSTOM",
-                "--base-url",
-                "https://llm.example.com",
-                "--model-name",
-                "my-model",
-                "--headers",
-                json.dumps({"X-Api-Key": "secret"}),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateCustomConfig(
-                provider="CUSTOM",
-                base_url="https://llm.example.com",
-                headers={"X-Api-Key": "secret"},
-                model_names=["my-model"],
-            )
-        )
-
-    def test_create_llm_vertex_provider(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that VERTEX_AI builds the config from its required flags."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-vertex",
-                "--provider",
-                "VERTEX_AI",
-                "--gcp-project-id",
-                "proj-1",
-                "--gcp-location",
-                "us-central1",
-                "--project-access-label",
-                "label-1",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateVertexAiConfig(
-                provider="VERTEX_AI",
-                project_id="proj-1",
-                location="us-central1",
-                project_access_label="label-1",
-            )
-        )
-
-    def test_create_llm_nvidia_nim_optional_fields(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that NVIDIA_NIM builds a config with only optional fields."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-nim",
-                "--provider",
-                "NVIDIA_NIM",
-                "--base-url",
-                "https://nim.example.com",
-                "--enable-default-models",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateNvidiaNimConfig(
-                provider="NVIDIA_NIM",
-                base_url="https://nim.example.com",
-                is_default_models_enabled=True,
-            )
-        )
-
-    def test_create_llm_litellm_requires_base_url_and_api_key(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that LITELLM builds the config from the endpoint and key."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-litellm",
-                "--provider",
-                "LITELLM",
-                "--base-url",
-                "https://litellm.example.com",
-                "--api-key",
-                "sk-litellm-x",
-                "--model-name",
-                "gpt-4o",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateLiteLlmConfig(
-                provider="LITELLM",
-                base_url="https://litellm.example.com",
-                api_key="sk-litellm-x",
-                model_names=["gpt-4o"],
-            )
-        )
-
-    def test_create_llm_litellm_rejects_missing_base_url(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that LITELLM without --base-url exits with a usage error."""
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-litellm",
-                "--provider",
-                "LITELLM",
-                "--api-key",
-                "sk-litellm-x",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code != 0
-        assert "--base-url" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
-
-    def test_create_llm_fireworks_requires_api_key(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that FIREWORKS builds the config from the API key."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-fireworks",
-                "--provider",
-                "FIREWORKS",
-                "--api-key",
-                "fw-key-x",
-                "--enable-default-models",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateFireworksConfig(
-                provider="FIREWORKS",
-                api_key="fw-key-x",
-                is_default_models_enabled=True,
-            )
-        )
-
-    def test_create_llm_together_ai_requires_api_key(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that TOGETHER_AI builds the config from the API key."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-together-ai",
-                "--provider",
-                "TOGETHER_AI",
-                "--api-key",
-                "together-key-x",
-                "--model-name",
-                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateTogetherAiConfig(
-                provider="TOGETHER_AI",
-                api_key="together-key-x",
-                model_names=["meta-llama/Llama-3.3-70B-Instruct-Turbo"],
-            )
-        )
-
-    def test_create_llm_deep_seek_requires_api_key(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that DEEP_SEEK builds the config from the API key."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-deep-seek",
-                "--provider",
-                "DEEP_SEEK",
-                "--api-key",
-                "deepseek-key-x",
-                "--model-name",
-                "deepseek-flash",
-                "--enable-default-models",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateDeepSeekConfig(
-                provider="DEEP_SEEK",
-                api_key="deepseek-key-x",
-                model_names=["deepseek-flash"],
-                is_default_models_enabled=True,
-            )
-        )
-
-    def test_create_llm_deep_seek_rejects_missing_api_key(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that DEEP_SEEK without --api-key exits with a usage error."""
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-deep-seek",
-                "--provider",
-                "DEEP_SEEK",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code != 0
-        assert "--api-key" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
-
-    def test_create_llm_bedrock_parses_auth(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that AWS_BEDROCK parses --auth into the auth oneOf."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-bedrock",
-                "--provider",
-                "AWS_BEDROCK",
-                "--auth",
-                json.dumps(
-                    {
-                        "auth_type": "DEFAULT",
-                        "role_arn": "arn:aws:iam::123:role/arize",
-                    }
-                ),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert isinstance(config.actual_instance, CreateAwsBedrockConfig)
-        assert isinstance(config.actual_instance.auth, CreateAwsBedrockAuth)
-
-    def test_create_llm_forwards_scopings(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that --scopings pass through to the SDK."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-openai",
-                "--provider",
-                "OPEN_AI",
-                "--api-key",
-                "sk-test",
-                "--scopings",
-                json.dumps([{"organization_id": "org_1", "space_id": "sp_1"}]),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        scopings = mock_client.integrations.create_llm.call_args.kwargs[
-            "scopings"
-        ]
-        assert len(scopings) == 1
-        assert isinstance(scopings[0], IntegrationScoping)
-        assert scopings[0].organization_id == "org_1"
-        assert scopings[0].space_id == "sp_1"
-
-    def test_create_llm_missing_required_flag_is_usage_error(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that a missing provider-required flag fails cleanly."""
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "x",
-                "--provider",
-                "OPEN_AI",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 2
-        assert "--api-key" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
-
-    def test_create_llm_invalid_auth_does_not_leak_generated_errors(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that a bad auth oneOf fails without generated parser dumps."""
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "x",
-                "--provider",
-                "AWS_BEDROCK",
-                "--auth",
-                json.dumps({"auth_type": "NOT_A_REAL_AUTH"}),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 2
-        assert "pydantic.dev" not in result.output
-        assert "oneof_schema" not in result.output
-        mock_client.integrations.create_llm.assert_not_called()
-
-    def test_create_llm_non_array_scopings_is_usage_error(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that a non-array scopings value fails cleanly."""
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "x",
-                "--provider",
-                "OPEN_AI",
-                "--api-key",
-                "sk-test",
-                "--scopings",
-                json.dumps({"space_id": "sp_1"}),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 2
-        assert "JSON array" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
+    """Tests for `ax integrations create llm <provider>`."""
 
     @pytest.mark.parametrize(
-        ("provider", "expected"),
+        ("provider", "options", "fields"),
         [
+            ("openai", _API_KEY_ARGS, {"api_key": "test-key"}),
             (
-                "TYPE_SAFE_AI",
-                CreateTypeSafeAiConfig(provider="TYPE_SAFE_AI", api_key="k-1"),
+                "anthropic",
+                [*_API_KEY_ARGS, "--base-url", _BASE_URL, _FUNCTION_OPTION],
+                {
+                    "api_key": "test-key",
+                    "base_url": _BASE_URL,
+                    "function_calling_enabled": False,
+                },
+            ),
+            ("gemini", _API_KEY_ARGS, {"api_key": "test-key"}),
+            (
+                "aws-bedrock",
+                ["--auth", json.dumps(_BEDROCK_AUTH), *_MODEL_ARGS],
+                {
+                    "auth": CreateAwsBedrockAuth.from_dict(_BEDROCK_AUTH),
+                    **_MODEL_FIELDS,
+                },
             ),
             (
-                "PERPLEXITY",
-                CreatePerplexityConfig(provider="PERPLEXITY", api_key="k-1"),
+                "custom",
+                ["--base-url", _BASE_URL, *_MODEL_ARGS],
+                {"base_url": _BASE_URL, **_MODEL_FIELDS},
+            ),
+            ("vertex-ai", _VERTEX_ARGS, _VERTEX_FIELDS),
+            (
+                "nvidia-nim",
+                ["--enable-default-models"],
+                {"is_default_models_enabled": True},
+            ),
+            (
+                "litellm",
+                [
+                    *_API_KEY_ARGS,
+                    "--base-url",
+                    _BASE_URL,
+                    "--headers",
+                    '{"X-Proxy-Key": "test-value"}',
+                ],
+                {
+                    "api_key": "test-key",
+                    "base_url": _BASE_URL,
+                    "headers": {"X-Proxy-Key": "test-value"},
+                },
+            ),
+            (
+                "fireworks",
+                [*_API_KEY_ARGS, *_MODEL_ARGS],
+                {"api_key": "test-key", **_MODEL_FIELDS},
+            ),
+            ("together-ai", _API_KEY_ARGS, {"api_key": "test-key"}),
+            ("deepseek", _API_KEY_ARGS, {"api_key": "test-key"}),
+            ("typesafe-ai", _API_KEY_ARGS, {"api_key": "test-key"}),
+            ("perplexity", _API_KEY_ARGS, {"api_key": "test-key"}),
+            (
+                "cloudflare",
+                [*_API_KEY_ARGS, "--account-id", _CLOUDFLARE_ACCOUNT_ID],
+                {
+                    "api_key": "test-key",
+                    "account_id": _CLOUDFLARE_ACCOUNT_ID,
+                },
+            ),
+        ],
+        ids=lambda value: value if isinstance(value, str) else None,
+    )
+    def test_create_routes_to_provider_method(
+        self,
+        provider: str,
+        options: list[str],
+        fields: dict[str, Any],
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        """Forward the provider options to the matching SDK method."""
+        method = getattr(
+            mock_client.integrations,
+            f"create_{provider.replace('-', '_')}_llm_integration",
+        )
+        method.return_value = _make_integration()
+
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                provider,
+                "--name",
+                "Demo",
+                *options,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        method.assert_called_once_with(name="Demo", **fields)
+
+    @pytest.mark.parametrize(
+        ("provider", "options", "required_option"),
+        [
+            ("openai", [], "--api-key"),
+            ("anthropic", [], "--api-key"),
+            ("gemini", [], "--api-key"),
+            ("aws-bedrock", [], "--auth"),
+            ("custom", [], "--base-url"),
+            ("vertex-ai", _VERTEX_ARGS[2:], "--gcp-project-id"),
+            (
+                "vertex-ai",
+                _VERTEX_ARGS[:2] + _VERTEX_ARGS[4:],
+                "--gcp-location",
+            ),
+            ("vertex-ai", _VERTEX_ARGS[:-2], "--project-access-label"),
+            ("litellm", ["--base-url", _BASE_URL], "--api-key"),
+            ("litellm", _API_KEY_ARGS, "--base-url"),
+            ("fireworks", [], "--api-key"),
+            ("together-ai", [], "--api-key"),
+            ("deepseek", [], "--api-key"),
+            ("typesafe-ai", [], "--api-key"),
+            ("perplexity", [], "--api-key"),
+            (
+                "cloudflare",
+                ["--account-id", _CLOUDFLARE_ACCOUNT_ID],
+                "--api-key",
+            ),
+            ("cloudflare", _API_KEY_ARGS, "--account-id"),
+        ],
+    )
+    def test_create_requires_provider_options(
+        self,
+        provider: str,
+        options: list[str],
+        required_option: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        """Reject missing provider options before calling the SDK."""
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                provider,
+                "--name",
+                "Demo",
+                *options,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2
+        assert "Missing option" in result.output
+        assert required_option in result.output
+        assert not mock_client.integrations.mock_calls
+
+    @pytest.mark.parametrize(
+        "provider_arg", [["--provider", "OPEN_AI"], ["--provider=OPEN_AI"]]
+    )
+    def test_legacy_create_syntax_points_to_provider_subcommands(
+        self,
+        provider_arg: list[str],
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                "--name",
+                "Demo",
+                *provider_arg,
+                *_API_KEY_ARGS,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2
+        assert "Select the provider with" in result.output
+        assert "<provider>" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    def test_create_rejects_options_for_another_provider(
+        self, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        """Reject a Cloudflare account ID when creating an OpenAI integration."""
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                "openai",
+                "--name",
+                "Demo",
+                *_API_KEY_ARGS,
+                "--account-id",
+                _CLOUDFLARE_ACCOUNT_ID,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2
+        assert "No such option" in result.output
+        assert "--account-id" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    def test_create_reads_custom_auth_and_scopings_files(
+        self, tmp_path: Path, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        """Pass auth and scoping objects loaded from JSON files to the SDK."""
+        auth_path = tmp_path / "auth.json"
+        auth_path.write_text('{"auth_type": "DEFAULT", "api_key": "test-key"}')
+        scopings_path = tmp_path / "scopings.json"
+        scopings_path.write_text(
+            '[{"organization_id": "org_1", "space_id": "sp_1"}]'
+        )
+        method = mock_client.integrations.create_custom_llm_integration
+        method.return_value = _make_integration()
+
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                "custom",
+                "--name",
+                "Demo",
+                "--base-url",
+                _BASE_URL,
+                "--enable-default-models",
+                "--auth",
+                str(auth_path),
+                "--scopings",
+                str(scopings_path),
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        fields = method.call_args.kwargs
+        assert fields["auth"].to_dict() == {
+            "auth_type": "DEFAULT",
+            "api_key": "test-key",
+        }
+        assert [scoping.to_dict() for scoping in fields["scopings"]] == [
+            {"organization_id": "org_1", "space_id": "sp_1"}
+        ]
+
+    def test_create_rejects_invalid_auth_without_leaking_inputs(
+        self, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        """Report invalid auth without printing the generated validation dump."""
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "llm",
+                "aws-bedrock",
+                "--name",
+                "Demo",
+                "--auth",
+                '{"auth_type": "UNKNOWN", "api_key": "test-secret"}',
+                "--enable-default-models",
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2
+        assert "Invalid auth" in result.output
+        assert "pydantic.dev" not in result.output
+        assert "test-secret" not in result.output
+        assert not mock_client.integrations.mock_calls
+
+    @pytest.mark.parametrize(
+        ("provider", "options", "error"),
+        [
+            ("nvidia-nim", [], "at least one model"),
+            (
+                "cloudflare",
+                [*_API_KEY_ARGS, "--account-id", "invalid-account"],
+                "account_id",
             ),
         ],
     )
-    def test_create_llm_decision_judge_api_key_providers(
+    def test_create_maps_local_sdk_validation_to_usage_error(
         self,
+        provider: str,
+        options: list[str],
+        error: str,
         mock_config: MagicMock,
         mock_client: MagicMock,
-        provider: str,
-        expected: object,
+        integration_api: MagicMock,
     ) -> None:
-        """Test that TYPE_SAFE_AI and PERPLEXITY build an api-key-only config."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
+        """Report SDK validation failures before making an API request."""
         result = _invoke(
             [
                 "integrations",
                 "create",
                 "llm",
-                "--name",
-                "judge-provider",
-                "--provider",
                 provider,
-                "--api-key",
-                "k-1",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(actual_instance=expected)
-
-    def test_create_llm_cloudflare_requires_account_id(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that CLOUDFLARE builds the config from the token and account."""
-        mock_client.integrations.create_llm.return_value = _make_integration()
-
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
                 "--name",
-                "my-cloudflare",
-                "--provider",
-                "CLOUDFLARE",
-                "--api-key",
-                "cf-token",
-                "--account-id",
-                _CLOUDFLARE_ACCOUNT_ID,
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        config = mock_client.integrations.create_llm.call_args.kwargs["config"]
-        assert config == CreateLlmConfig(
-            actual_instance=CreateCloudflareConfig(
-                provider="CLOUDFLARE",
-                api_key="cf-token",
-                account_id=_CLOUDFLARE_ACCOUNT_ID,
-            )
-        )
-
-    def test_create_llm_cloudflare_missing_account_id_is_usage_error(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        result = _invoke(
-            [
-                "integrations",
-                "create",
-                "llm",
-                "--name",
-                "my-cloudflare",
-                "--provider",
-                "CLOUDFLARE",
-                "--api-key",
-                "cf-token",
+                "Demo",
+                *options,
             ],
             mock_config,
             mock_client,
         )
 
         assert result.exit_code == 2
-        assert "--account-id" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
+        assert error in result.output
+        assert "invalid-account" not in result.output
+        assert "pydantic.dev" not in result.output
+        integration_api.create_integration.assert_not_called()
 
-    def test_create_llm_cloudflare_invalid_account_id_is_usage_error(
+    def test_create_rejects_invalid_output_before_writing(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
+        """Check the output format before creating a remote integration."""
+        method = mock_client.integrations.create_openai_llm_integration
+        method.return_value = _make_integration()
+
         result = _invoke(
             [
                 "integrations",
                 "create",
                 "llm",
+                "openai",
                 "--name",
-                "my-cloudflare",
-                "--provider",
-                "CLOUDFLARE",
-                "--api-key",
-                "cf-token",
-                "--account-id",
-                "too-short",
+                "Demo",
+                "--output",
+                "invalid",
+                *_API_KEY_ARGS,
             ],
             mock_config,
             mock_client,
         )
 
-        assert result.exit_code == 2
-        mock_client.integrations.create_llm.assert_not_called()
+        assert result.exit_code == 5
+        assert "Invalid output option" in result.output
+        method.assert_not_called()
 
-    @pytest.mark.parametrize("provider", ["OPEN_AI", "PERPLEXITY"])
-    def test_create_llm_account_id_rejected_for_other_providers(
-        self, mock_config: MagicMock, mock_client: MagicMock, provider: str
+    @pytest.mark.parametrize(
+        ("failure", "detail"),
+        [
+            pytest.param(
+                json.JSONDecodeError("Invalid JSON", "<html>", 0),
+                "Invalid JSON",
+                id="json",
+            ),
+            pytest.param(
+                ValidationError.from_exception_data(
+                    "Integration",
+                    [{"type": "string_type", "loc": ("name",), "input": []}],
+                ),
+                "name: Input should be a valid string",
+                id="schema",
+            ),
+            pytest.param(
+                ValueError("Could not configure request"),
+                "Could not configure request",
+                id="request",
+            ),
+            pytest.param(
+                ValueError(
+                    "Invalid header value b'Bearer secret-marker\\nkey'"
+                ),
+                "Invalid request header value",
+                id="invalid-header",
+            ),
+        ],
+    )
+    def test_create_reports_non_validation_sdk_failure(
+        self,
+        failure: ValueError,
+        detail: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
     ) -> None:
+        """Report an SDK failure without claiming it reached the server."""
+        integration_api.create_integration.side_effect = failure
+
         result = _invoke(
             [
                 "integrations",
                 "create",
                 "llm",
+                "openai",
                 "--name",
-                "x",
-                "--provider",
-                provider,
-                "--api-key",
-                "k-1",
-                "--account-id",
-                _CLOUDFLARE_ACCOUNT_ID,
+                "Demo",
+                *_API_KEY_ARGS,
             ],
             mock_config,
             mock_client,
         )
 
-        assert result.exit_code == 2
-        assert "--account-id" in result.output
-        assert "CLOUDFLARE" in result.output
-        mock_client.integrations.create_llm.assert_not_called()
+        assert result.exit_code == 4, result.output
+        assert "Failed to create integration" in result.output
+        assert "may have been applied" not in result.output
+        assert detail in result.output
+        assert "<html>" not in result.output
+        assert "input_value" not in result.output
+        assert "secret-marker" not in result.output
+        integration_api.create_integration.assert_called_once()
 
-    def test_create_llm_sdk_error_exits_nonzero(
+    def test_create_sdk_error_exits_nonzero(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
-        """Test that an SDK error (e.g. 409) results in a non-zero exit."""
-        mock_client.integrations.create_llm.side_effect = RuntimeError("409")
+        """Preserve API error formatting for provider-specific creates."""
+        mock_client.integrations.create_openai_llm_integration.side_effect = (
+            RuntimeError("409")
+        )
+
         result = _invoke(
             [
                 "integrations",
                 "create",
                 "llm",
+                "openai",
                 "--name",
-                "x",
-                "--provider",
-                "OPEN_AI",
-                "--api-key",
-                "sk-test",
+                "Demo",
+                *_API_KEY_ARGS,
             ],
             mock_config,
             mock_client,
         )
-        assert result.exit_code != 0
+
+        assert result.exit_code == 4
+        assert "Failed to create integration" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -967,6 +785,43 @@ class TestCreateLlmIntegration:
 
 class TestCreateAgentIntegration:
     """Tests for `ax integrations create agent`."""
+
+    def test_create_agent_sends_scoping_in_request(
+        self,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+    ) -> None:
+        """Send the requested visibility through the SDK to the REST API."""
+        integration_api.create_integration.return_value.actual_instance = (
+            AgentIntegration(id=_INTEGRATION_ID, type="AGENT", name="Demo")
+        )
+
+        result = _invoke(
+            [
+                "integrations",
+                "create",
+                "agent",
+                "--name",
+                "Demo",
+                "--endpoint",
+                "https://agent.example.com/run",
+                "--input-schema",
+                '{"type": "object"}',
+                "--scopings",
+                '[{"organization_id": "org_1", "space_id": "sp_1"}]',
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        request = integration_api.create_integration.call_args.kwargs[
+            "create_integration_request"
+        ]
+        assert request.to_dict()["scopings"] == [
+            {"organization_id": "org_1", "space_id": "sp_1"}
+        ]
 
     def test_create_agent_maps_flags_to_kwargs(
         self, mock_config: MagicMock, mock_client: MagicMock
@@ -1096,215 +951,442 @@ class TestCreateAgentIntegration:
 # ---------------------------------------------------------------------------
 
 
-class TestUpdateLlmIntegration:
-    """Tests for `ax integrations update llm <id>`."""
+@pytest.mark.parametrize(
+    ("command", "provider", "target", "option", "fragment"),
+    [
+        (
+            "create",
+            "custom",
+            ["--name", "Demo", "--base-url", _BASE_URL],
+            "--auth",
+            '"client_secret":"secret-marker"',
+        ),
+        (
+            "update",
+            "custom",
+            [_INTEGRATION_ID],
+            "--auth",
+            '"client_secret":"secret-marker"',
+        ),
+        (
+            "update",
+            "aws-bedrock",
+            [_INTEGRATION_ID],
+            "--auth",
+            '"api_key":"secret-marker"',
+        ),
+        (
+            "update",
+            "custom",
+            [_INTEGRATION_ID],
+            "--headers",
+            '"X-Api-Key":"secret-marker"',
+        ),
+    ],
+)
+def test_llm_credential_json_errors_hide_input(
+    command: str,
+    provider: str,
+    target: list[str],
+    option: str,
+    fragment: str,
+    mock_config: MagicMock,
+    mock_client: MagicMock,
+) -> None:
+    """Credential fragments mistaken for filenames stay out of CLI errors."""
+    result = _invoke(
+        ["integrations", command, "llm", provider, *target, option, fragment],
+        mock_config,
+        mock_client,
+    )
 
-    def test_update_llm_sends_only_present_fields(
-        self, mock_config: MagicMock, mock_client: MagicMock
+    assert result.exit_code == 2
+    assert "secret-marker" not in result.output
+    assert option in result.output
+    assert not mock_client.integrations.mock_calls
+
+
+class TestUpdateLlmIntegration:
+    """Tests for `ax integrations update llm <provider> <name-or-id>`."""
+
+    @pytest.mark.parametrize(
+        ("provider", "options", "fields"),
+        [
+            ("openai", [_FUNCTION_OPTION], {"function_calling_enabled": False}),
+            ("anthropic", ["--clear-base-url"], {"base_url": None}),
+            ("gemini", _API_KEY_ARGS, {"api_key": "test-key"}),
+            (
+                "aws-bedrock",
+                ["--auth", json.dumps(_BEDROCK_AUTH)],
+                {"auth": CreateAwsBedrockAuth.from_dict(_BEDROCK_AUTH)},
+            ),
+            (
+                "custom",
+                ["--clear-api-key", "--headers", "null", "--scopings", "[]"],
+                {"api_key": None, "headers": None, "scopings": []},
+            ),
+            ("vertex-ai", _VERTEX_ARGS, _VERTEX_FIELDS),
+            (
+                "nvidia-nim",
+                ["--clear-api-key", "--clear-base-url"],
+                {"api_key": None, "base_url": None},
+            ),
+            ("litellm", ["--base-url", _BASE_URL], {"base_url": _BASE_URL}),
+            ("fireworks", _MODEL_ARGS, _MODEL_FIELDS),
+            ("together-ai", _API_KEY_ARGS, {"api_key": "test-key"}),
+            ("deepseek", _MODEL_ARGS, _MODEL_FIELDS),
+            ("typesafe-ai", _API_KEY_ARGS, {"api_key": "test-key"}),
+            ("perplexity", _API_KEY_ARGS, {"api_key": "test-key"}),
+            (
+                "cloudflare",
+                ["--account-id", _CLOUDFLARE_ACCOUNT_ID],
+                {"account_id": _CLOUDFLARE_ACCOUNT_ID},
+            ),
+        ],
+        ids=lambda value: value if isinstance(value, str) else None,
+    )
+    def test_update_routes_only_provided_options_to_provider_method(
+        self,
+        provider: str,
+        options: list[str],
+        fields: dict[str, Any],
+        mock_config: MagicMock,
+        mock_client: MagicMock,
     ) -> None:
-        """Test that only provided flags become SDK kwargs."""
-        mock_client.integrations.update_llm.return_value = _make_integration()
+        """Forward explicit nulls and false and omit other configuration."""
+        method = getattr(
+            mock_client.integrations,
+            f"update_{provider.replace('-', '_')}_llm_integration",
+        )
+        method.return_value = _make_integration()
 
         result = _invoke(
             [
                 "integrations",
                 "update",
                 "llm",
+                provider,
+                _INTEGRATION_ID,
+                *options,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        method.assert_called_once_with(
+            integration=_INTEGRATION_ID, space=None, **fields
+        )
+
+    def test_update_forwards_name_and_space(
+        self, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        """Allow changes to an integration name with a space lookup filter."""
+        method = mock_client.integrations.update_openai_llm_integration
+        method.return_value = _make_integration()
+
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "llm",
+                "openai",
+                "--space",
+                "Test space",
+                "--name",
+                "Renamed",
+                "Original",
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        method.assert_called_once_with(
+            integration="Original", space="Test space", name="Renamed"
+        )
+
+    @pytest.mark.parametrize(
+        ("provider", "option", "field", "value"),
+        [
+            ("openai", "--api-key", "api_key", "null"),
+            ("custom", "--api-key", "api_key", "null"),
+            ("nvidia-nim", "--api-key", "api_key", "  NuLl  "),
+            ("anthropic", "--base-url", "base_url", "null"),
+            ("litellm", "--base-url", "base_url", " null "),
+        ],
+    )
+    def test_update_passes_literal_null_to_the_sdk(
+        self,
+        provider: str,
+        option: str,
+        field: str,
+        value: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        method = getattr(
+            mock_client.integrations,
+            f"update_{provider.replace('-', '_')}_llm_integration",
+        )
+        method.return_value = _make_integration()
+
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "llm",
+                provider,
+                _INTEGRATION_ID,
+                option,
+                value,
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 0, result.output
+        method.assert_called_once_with(
+            integration=_INTEGRATION_ID, space=None, **{field: value}
+        )
+
+    @pytest.mark.parametrize("provider", _REQUIRED_API_KEY_PROVIDERS)
+    def test_update_rejects_blank_required_api_key(
+        self,
+        provider: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+    ) -> None:
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "llm",
+                provider,
                 _INTEGRATION_ID,
                 "--api-key",
-                "sk-new",
+                "  \t",
             ],
             mock_config,
             mock_client,
         )
 
-        assert result.exit_code == 0, result.output
-        mock_client.integrations.update_llm.assert_called_once_with(
-            integration=_INTEGRATION_ID,
-            space=None,
-            api_key="sk-new",
+        assert result.exit_code == 2, result.output
+        assert "api_key" in result.output
+        integration_api.list_integrations.assert_not_called()
+        integration_api.update_integration.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("provider", "option", "clear"),
+        [
+            ("custom", "--api-key", "--clear-api-key"),
+            ("anthropic", "--base-url", "--clear-base-url"),
+        ],
+    )
+    def test_update_rejects_replacing_and_clearing_the_same_field(
+        self,
+        provider: str,
+        option: str,
+        clear: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "llm",
+                provider,
+                _INTEGRATION_ID,
+                option,
+                "value",
+                clear,
+            ],
+            mock_config,
+            mock_client,
         )
 
-    def test_update_llm_forwards_account_id(
+        assert result.exit_code == 2, result.output
+        assert f"Use either {option} or {clear}" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            [_INTEGRATION_ID, "--name", "Renamed"],
+            ["--name", "Renamed", _INTEGRATION_ID],
+            ["openai", "--name", "Renamed"],
+        ],
+    )
+    def test_legacy_update_syntax_points_to_provider_subcommands(
+        self, args: list[str], mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        result = _invoke(
+            ["integrations", "update", "llm", *args], mock_config, mock_client
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "Select the integration's provider with" in result.output
+        assert "<provider> <integration>" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            [_INTEGRATION_ID],
+            ["--space", "Test space", _INTEGRATION_ID],
+            ["--space=Test space", _INTEGRATION_ID],
+        ],
+    )
+    def test_update_reports_unknown_provider_as_unknown_command(
+        self, args: list[str], mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        result = _invoke(
+            ["integrations", "update", "llm", "opnai", *args],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "No such command" in result.output
+        assert "opnai" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    def test_update_requires_scopings_to_be_an_array(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
-        mock_client.integrations.update_llm.return_value = _make_integration()
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "llm",
+                "openai",
+                _INTEGRATION_ID,
+                "--scopings",
+                "{}",
+            ],
+            mock_config,
+            mock_client,
+        )
+
+        assert result.exit_code == 2
+        assert "--scopings must be a JSON array" in result.output
+        assert not mock_client.integrations.mock_calls
+
+    @pytest.mark.parametrize(
+        "detail", ["provider is immutable", "invalid API key"]
+    )
+    def test_update_explains_provider_mismatch_without_masking_other_errors(
+        self, detail: str, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        problem = ApiException(status=422, reason="Unprocessable Entity")
+        problem.body = json.dumps({"detail": detail})
+        mock_client.integrations.update_openai_llm_integration.side_effect = (
+            problem
+        )
 
         result = _invoke(
             [
                 "integrations",
                 "update",
                 "llm",
-                _INTEGRATION_ID,
-                "--account-id",
-                _CLOUDFLARE_ACCOUNT_ID,
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        mock_client.integrations.update_llm.assert_called_once_with(
-            integration=_INTEGRATION_ID,
-            space=None,
-            account_id=_CLOUDFLARE_ACCOUNT_ID,
-        )
-
-    def test_update_llm_maps_name_and_function_calling(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that --name and function-calling map to SDK kwargs."""
-        mock_client.integrations.update_llm.return_value = _make_integration()
-
-        _invoke(
-            [
-                "integrations",
-                "update",
-                "llm",
+                "openai",
                 _INTEGRATION_ID,
                 "--name",
-                "renamed",
-                "--no-function-calling-enabled",
+                "Renamed",
             ],
             mock_config,
             mock_client,
         )
 
-        mock_client.integrations.update_llm.assert_called_once_with(
-            integration=_INTEGRATION_ID,
-            space=None,
-            name="renamed",
-            function_calling_enabled=False,
-        )
+        if detail == "provider is immutable":
+            assert result.exit_code == 2
+            assert "different provider" in result.output
+            assert "subcommand" in result.output
+        else:
+            assert result.exit_code == 4
+            assert "422" in result.output
+            assert "different provider" not in result.output
 
-    def test_update_llm_null_headers_clears(
-        self, mock_config: MagicMock, mock_client: MagicMock
+    @pytest.mark.parametrize(
+        "foreign_option", ["--account-id", "--provider", "--base-url"]
+    )
+    def test_update_rejects_unsupported_options(
+        self,
+        foreign_option: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
     ) -> None:
-        """Test that --headers null is forwarded as None to clear."""
-        mock_client.integrations.update_llm.return_value = _make_integration()
-
-        _invoke(
-            [
-                "integrations",
-                "update",
-                "llm",
-                _INTEGRATION_ID,
-                "--headers",
-                "null",
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        mock_client.integrations.update_llm.assert_called_once_with(
-            integration=_INTEGRATION_ID,
-            space=None,
-            headers=None,
-        )
-
-    def test_update_llm_parses_bedrock_auth(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that --auth is parsed into the auth oneOf."""
-        mock_client.integrations.update_llm.return_value = _make_integration()
-
+        """Reject generic and provider-specific options that do not apply."""
         result = _invoke(
             [
                 "integrations",
                 "update",
                 "llm",
+                "openai",
                 _INTEGRATION_ID,
-                "--auth",
-                json.dumps(
-                    {
-                        "auth_type": "DEFAULT",
-                        "role_arn": "arn:aws:iam::123:role/arize",
-                    }
-                ),
-            ],
-            mock_config,
-            mock_client,
-        )
-
-        assert result.exit_code == 0, result.output
-        auth = mock_client.integrations.update_llm.call_args.kwargs["auth"]
-        assert isinstance(auth, CreateAwsBedrockAuth)
-        assert auth.actual_instance.role_arn == "arn:aws:iam::123:role/arize"
-
-    def test_update_llm_invalid_auth_does_not_leak_generated_errors(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that a bad auth oneOf fails without generated parser dumps."""
-        result = _invoke(
-            [
-                "integrations",
-                "update",
-                "llm",
-                _INTEGRATION_ID,
-                "--auth",
-                json.dumps({"auth_type": "NOT_A_REAL_AUTH"}),
+                foreign_option,
+                "value",
             ],
             mock_config,
             mock_client,
         )
 
         assert result.exit_code == 2
-        assert "pydantic.dev" not in result.output
-        assert "oneof_schema" not in result.output
-        mock_client.integrations.update_llm.assert_not_called()
+        assert "No such option" in result.output
+        assert foreign_option in result.output
+        assert not mock_client.integrations.mock_calls
 
-    def test_update_llm_rejects_provider_flag(
-        self, mock_config: MagicMock, mock_client: MagicMock
+    def test_update_requires_at_least_one_change(
+        self,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
     ) -> None:
-        """Test that provider is immutable — no --provider flag exists."""
+        """Reject an empty update even when a space lookup filter is present."""
         result = _invoke(
             [
                 "integrations",
                 "update",
                 "llm",
+                "openai",
                 _INTEGRATION_ID,
-                "--provider",
-                "ANTHROPIC",
+                "--space",
+                "Test space",
             ],
             mock_config,
             mock_client,
         )
 
         assert result.exit_code == 2
-        assert "provider" in result.output.lower()
-        mock_client.integrations.update_llm.assert_not_called()
+        assert "At least one field must be provided" in result.output
+        integration_api.list_integrations.assert_not_called()
+        integration_api.update_integration.assert_not_called()
 
-    def test_update_llm_empty_is_usage_error(
+    def test_update_sdk_error_exits_nonzero(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
-        """Test that a no-field update fails without calling the SDK."""
-        result = _invoke(
-            ["integrations", "update", "llm", _INTEGRATION_ID],
-            mock_config,
-            mock_client,
+        """Preserve API error formatting for provider-specific updates."""
+        mock_client.integrations.update_openai_llm_integration.side_effect = (
+            RuntimeError("404")
         )
 
-        assert result.exit_code == 2
-        mock_client.integrations.update_llm.assert_not_called()
-
-    def test_update_llm_sdk_error_exits_nonzero(
-        self, mock_config: MagicMock, mock_client: MagicMock
-    ) -> None:
-        """Test that an SDK error results in a non-zero exit."""
-        mock_client.integrations.update_llm.side_effect = RuntimeError("422")
         result = _invoke(
             [
                 "integrations",
                 "update",
                 "llm",
+                "openai",
                 _INTEGRATION_ID,
-                "--name",
-                "x",
+                *_API_KEY_ARGS,
             ],
             mock_config,
             mock_client,
         )
-        assert result.exit_code != 0
+
+        assert result.exit_code == 4
+        assert "Failed to update integration" in result.output
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.41.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.40.0...arize-ax-cli/v1.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **integrations:** LLM integration create and update commands now require a provider subcommand. For example, change `ax integrations create llm --provider OPEN_AI …` to `ax integrations create llm openai …`, and change `ax integrations update llm <integration>` to `ax integrations update llm openai <integration>` for an OpenAI integration. Use `--clear-api-key` or `--clear-base-url` on providers that support clearing.
+
+### 🎁 New Features
+
+* **integrations:** add provider-specific LLM integration commands ([#96456](https://github.com/Arize-ai/arize/issues/96456)) ([fabff0e](https://github.com/Arize-ai/arize/commit/fabff0ec601dc939c929d44d14cb7c87ba154f9f))
+* **tasks:** declare PARTIAL_COMPLETED task run status ([#96554](https://github.com/Arize-ai/arize/issues/96554)) ([a141dc8](https://github.com/Arize-ai/arize/commit/a141dc86cd39cff5a1e656f15e2a62daf0e7cd84))
+
 ## [0.40.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.39.0...arize-ax-cli/v0.40.0) (2026-11-23)
 
 

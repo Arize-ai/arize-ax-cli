@@ -62,6 +62,7 @@
     - [`ax experiments run` — execute a task locally](#ax-experiments-run--execute-a-task-locally)
     - [`ax experiments create` — publish pre-computed runs](#ax-experiments-create--publish-pre-computed-runs)
   - [Integrations](#integrations)
+    - [Migrating existing LLM integration commands](#migrating-existing-llm-integration-commands)
   - [Organizations](#organizations)
   - [Projects](#projects)
   - [Prompts](#prompts)
@@ -1344,37 +1345,35 @@ standalone experiment that has none. One of the two is required.
 
 ### Integrations
 
-Manage integrations on the unified polymorphic endpoint. `LLM` integrations
-configure a model provider; `AGENT` integrations connect your own agent
-exposed at an HTTPS endpoint. This supersedes `ax ai-integrations`, which
-manages LLM integrations on the deprecating `/v2/ai-integrations` endpoint.
+`LLM` integrations configure a model provider. `AGENT` integrations connect
+your own agent exposed at an HTTPS endpoint.
 
-`create` and `update` are split into per-type subcommands (`create llm` /
-`create agent`, `update llm` / `update agent`) that mirror the SDK's typed
-methods, so `--help` shows only the fields that apply to that type. On
-`update`, only the fields you pass are changed; omitted fields are left
-unchanged.
+Choose a provider with `ax integrations create llm <provider>` or
+`ax integrations update llm <provider> <integration>`. Run either command
+with `--help` to see the provider's options. An update changes only the
+fields you pass.
 
 ```bash
-# List integrations of every type (or filter with --type LLM|AGENT)
-ax integrations list [--type AGENT] [--provider <provider>] [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
+# List integrations, with optional type and provider filters
+ax integrations list [--type LLM|AGENT] [--provider <provider>] [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
 
-# Get an integration by ID, or by name (names are unique per type, so pass --type)
+# Get an integration by ID or by name with its type
 ax integrations get <integration> [--type LLM|AGENT]
 
-# Create an LLM integration (OpenAI example)
-ax integrations create llm --name "OpenAI Prod" --provider OPEN_AI --api-key sk-...
+# Create an OpenAI LLM integration
+ax integrations create llm openai --name "OpenAI Prod" --api-key sk-...
 
 # Create an LLM integration with a custom endpoint
-ax integrations create llm --name "Custom LLM" --provider CUSTOM \
-  --base-url https://my-llm.example.com --headers '{"X-Api-Key": "secret"}'
+ax integrations create llm custom --name "Custom LLM" \
+  --base-url https://my-llm.example.com --model-name my-model \
+  --headers '{"X-Api-Key": "secret"}'
 
 # Create an AWS Bedrock LLM integration
-ax integrations create llm --name "Bedrock" --provider AWS_BEDROCK \
+ax integrations create llm aws-bedrock --name "Bedrock" --enable-default-models \
   --auth '{"auth_type": "DEFAULT", "role_arn": "arn:aws:iam::123456789:role/MyRole"}'
 
-# Create a Cloudflare LLM integration (used only by Decision Judge evaluators)
-ax integrations create llm --name "Cloudflare" --provider CLOUDFLARE \
+# Create a Cloudflare LLM integration for Decision Judge evaluators
+ax integrations create llm cloudflare --name "Cloudflare" \
   --api-key <cloudflare-api-token> --account-id <32-character-account-id>
 
 # Create an agent integration
@@ -1382,8 +1381,11 @@ ax integrations create agent --name "My Agent" \
   --endpoint https://agent.example.com/run \
   --input-schema '{"type": "object"}'
 
-# Update an LLM integration (only the fields you pass change)
-ax integrations update llm <integration> --name "Renamed" --api-key sk-new
+# Update an OpenAI LLM integration
+ax integrations update llm openai <integration> --name "Renamed" --api-key sk-new
+
+# Clear all custom headers from an existing custom LLM integration
+ax integrations update llm custom <integration> --headers null
 
 # Update an agent integration
 ax integrations update agent <integration> --endpoint https://agent.example.com/v2/run
@@ -1392,22 +1394,38 @@ ax integrations update agent <integration> --endpoint https://agent.example.com/
 ax integrations delete <integration> [--type LLM|AGENT] [--force]
 ```
 
-**LLM provider requirements:**
+**Required options for LLM creation**
 
-| Provider | Value | Required flags |
-| --- | --- | --- |
-| OpenAI | `OPEN_AI` | `--api-key` |
-| Anthropic | `ANTHROPIC` | `--api-key` |
-| Google Gemini | `GEMINI` | `--api-key` |
-| AWS Bedrock | `AWS_BEDROCK` | `--auth` (JSON) |
-| Custom | `CUSTOM` | `--base-url` |
-| Vertex AI | `VERTEX_AI` | `--gcp-project-id`, `--gcp-location`, `--project-access-label` |
-| NVIDIA NIM | `NVIDIA_NIM` | at least one model source (`--model-name` or `--enable-default-models`) |
-| TypeSafe AI | `TYPE_SAFE_AI` | `--api-key` (Decision Judge only) |
-| Perplexity | `PERPLEXITY` | `--api-key` (Decision Judge only) |
-| Cloudflare | `CLOUDFLARE` | `--api-key`, `--account-id` (Decision Judge only) |
+All providers require `--name`. For the rows that list a model source, supply
+one or more `--model-name` values or use `--enable-default-models`. LiteLLM
+discovers models from its configured endpoint and has no
+`--enable-default-models` option.
 
-`--account-id` is valid only for `CLOUDFLARE`. Pass it to `update llm` to change the account ID.
+| Provider | API provider | Subcommand | Additional requirements |
+| --- | --- | --- | --- |
+| OpenAI | `OPEN_AI` | `openai` | `--api-key` |
+| Anthropic | `ANTHROPIC` | `anthropic` | `--api-key` |
+| Google Gemini | `GEMINI` | `gemini` | `--api-key` |
+| AWS Bedrock | `AWS_BEDROCK` | `aws-bedrock` | `--auth`, model source |
+| Custom | `CUSTOM` | `custom` | `--base-url`, model source |
+| Vertex AI | `VERTEX_AI` | `vertex-ai` | `--gcp-project-id`, `--gcp-location`, `--project-access-label` |
+| NVIDIA NIM | `NVIDIA_NIM` | `nvidia-nim` | Model source |
+| LiteLLM | `LITELLM` | `litellm` | `--base-url`, `--api-key` |
+| Fireworks AI | `FIREWORKS` | `fireworks` | `--api-key` |
+| Together AI | `TOGETHER_AI` | `together-ai` | `--api-key` |
+| DeepSeek | `DEEP_SEEK` | `deepseek` | `--api-key` |
+| TypeSafe AI | `TYPE_SAFE_AI` | `typesafe-ai` | `--api-key` (Decision Judge only) |
+| Perplexity | `PERPLEXITY` | `perplexity` | `--api-key` (Decision Judge only) |
+| Cloudflare | `CLOUDFLARE` | `cloudflare` | `--api-key`, `--account-id` (Decision Judge only) |
+
+`--auth`, `--headers`, and `--scopings` accept inline JSON or a path to a
+JSON file. For a custom endpoint, use either `--api-key` or `--auth` to
+configure authentication. On update, `--auth` replaces the entire stored
+authentication configuration.
+
+On update, use `--clear-api-key` for Custom or NVIDIA NIM and
+`--clear-base-url` to reset Anthropic or NVIDIA NIM to the provider's default
+URL. Values passed to `--api-key` and `--base-url` are sent as provided.
 
 ### Organizations
 
@@ -1882,7 +1900,7 @@ ax tasks trigger-run <task-id> \
 # ── Run management ────────────────────────────────────────────────────────────
 
 # List runs for a task (optionally filtered by status)
-ax tasks list-runs <task-id> [--status PENDING|RUNNING|COMPLETED|FAILED|CANCELLED] \
+ax tasks list-runs <task-id> [--status PENDING|RUNNING|COMPLETED|FAILED|CANCELLED|PARTIAL_COMPLETED] \
   [--limit 15] [--cursor <cursor>]
 
 # Get a specific run
