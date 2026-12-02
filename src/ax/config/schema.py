@@ -335,6 +335,32 @@ class UpdateConfig(BaseModel):
     )
 
 
+class FireworksConfig(BaseModel):
+    """Optional Fireworks credentials for ``ax post-train``.
+
+    Prefer ``api_key = "${FIREWORKS_API_KEY}"`` so the key stays in the
+    environment; the ``FIREWORKS_API_KEY`` variable always takes precedence.
+    """
+
+    api_key: str | None = Field(
+        default=None,
+        description="Fireworks API key or ${ENV_VAR} reference",
+    )
+
+
+class BasetenConfig(BaseModel):
+    """Optional Baseten credentials for ``ax post-train --provider baseten``.
+
+    Prefer ``api_key = "${BASETEN_API_KEY}"`` so the key stays in the
+    environment; the ``BASETEN_API_KEY`` variable always takes precedence.
+    """
+
+    api_key: str | None = Field(
+        default=None,
+        description="Baseten API key or ${ENV_VAR} reference",
+    )
+
+
 class Config(BaseModel):
     """Root configuration model."""
 
@@ -345,6 +371,8 @@ class Config(BaseModel):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     update: UpdateConfig = Field(default_factory=UpdateConfig)
+    fireworks: FireworksConfig = Field(default_factory=FireworksConfig)
+    baseten: BasetenConfig = Field(default_factory=BasetenConfig)
 
     model_config = {"extra": "ignore"}
 

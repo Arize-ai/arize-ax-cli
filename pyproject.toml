@@ -36,6 +36,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+baseten = [
+    "baseten-loops>=0.34, <1; python_version >= '3.12'",  # ax post-train --provider baseten
+    "jinja2>=3.1; python_version >= '3.12'",  # tokenizer chat templates
+]
 dev = [
     "mypy==1.19.1",
     "pandas-stubs>=2.2.0",
@@ -186,6 +190,7 @@ module = [
     "requests_futures.*",
     "interpret_community.*",
     "sklearn.*",
+    "baseten.*",
 ]
 ignore_missing_imports = true
 

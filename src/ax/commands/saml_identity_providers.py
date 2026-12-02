@@ -177,7 +177,7 @@ def create_identity_provider(
     output: Output = "",
     verbose: Verbose = False,
 ) -> None:
-    """Create a configuration from a JSON request file."""
+    """Create a configuration from JSON on on-prem."""
     body = _body(input_file, CreateRequest)
     _execute(
         lambda client: client.create(body=body),
@@ -204,7 +204,7 @@ def update_identity_provider(
     output: Output = "",
     verbose: Verbose = False,
 ) -> None:
-    """Update supplied configuration fields from a JSON file."""
+    """Update configuration fields from JSON on on-prem."""
     body = _body(input_file, UpdateRequest)
     _execute(
         lambda client: client.update(idp_id=idp_id, body=body),
@@ -222,7 +222,7 @@ def delete_identity_provider(
     output: Output = "",
     verbose: Verbose = False,
 ) -> None:
-    """Remove a database configuration after enforcement is disabled."""
+    """Remove a configuration on on-prem after disabling enforcement."""
     if not force and not confirm(
         f"Remove SAML configuration '{idp_id}'?", default=False
     ):

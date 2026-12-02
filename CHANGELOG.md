@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.42.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.41.0...arize-ax-cli/v0.42.0) (2026-12-02)
+
+
+### 🎁 New Features
+
+* **ax-cli:** add post-train command group (sft chain) ([#89477](https://github.com/Arize-ai/arize/issues/89477)) ([2b225c9](https://github.com/Arize-ai/arize/commit/2b225c9cd8a803ec24ec6acbc0bd38edb57aeb03))
+
+
+### 🐛 Bug Fixes
+
+* **auth:** restrict SAML provider writes in Arize AX ([#97225](https://github.com/Arize-ai/arize/issues/97225)) ([eee9d70](https://github.com/Arize-ai/arize/commit/eee9d70d0cd0ca5870b0c7a1a94ae7f8e9288709))
+
 ## [0.41.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.40.0...arize-ax-cli/v1.0.0) (2026-12-01)
 
 

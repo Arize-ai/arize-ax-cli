@@ -1478,6 +1478,94 @@ ax projects update <project> --name "Updated Name" [--space <space>]
 ax projects delete <project> [--force]
 ```
 
+### Post-Training
+
+Turn a project's traces into a fine-tuned model and prove it with an Arize
+experiment. Each step records its ids in `post-train.json` inside `--dir`
+(default `./post-train`) so steps can run alone, be resumed, or be mixed with
+the UI. Steps that spend money stop before spending unless `--confirm` is
+passed. Training and serving run on a provider chosen with `--provider`
+(`baseten` by default, or `fireworks`); the choice is remembered in the
+manifest so later steps pick it up. Keys come from `BASETEN_API_KEY` /
+`FIREWORKS_API_KEY` (or `[baseten] api_key = "${BASETEN_API_KEY}"` and
+`[fireworks] api_key = "${FIREWORKS_API_KEY}"` in the profile). Fireworks
+retired managed fine-tuning for new jobs in November 2026, so on Fireworks
+only resuming, deploying and evaluating an existing job still works; new
+training goes through Baseten. Grading goes
+through the space's own evaluator via an evaluation task, so the grader is
+the one you already run in production.
+
+```bash
+# one-time: you are shipping trace data to a training provider
+ax post-train acknowledge-data-rights
+ax post-train doctor                                   # arize auth, provider keys, ack
+
+# 1. export every span of the traces matching a filter (chunked flight export)
+ax post-train export my-project --space <SPACE_ID> --days 30 \
+  --filter "attributes.metadata.copilot_router_type = 'SEARCH'" --dir ./post-train
+
+# 2. one task per LLM span: prompt from llm.input_messages, target from llm.output_messages
+ax post-train build --dir ./post-train --target tool-call --holdout 0.15
+ax post-train plan --dir ./post-train                   # rows, tokens, dollars, and the exact train command; no network
+
+# 3. holdout dataset in arize (+ optional gold labeling queue, one record per session)
+ax post-train dataset --name my-holdout --space <SPACE_ID> --dir ./post-train \
+  --gold-queue --annotator-email you@example.com --config-id <ANNOTATION_CONFIG_ID> \
+  --project-id <PROJECT_ID> --sample 100
+
+# 4. lora sft on baseten: the cli drives the loop on a hosted loops trainer, saves a
+#    sampler checkpoint, and deactivates the trainer (needs `uv pip install 'arize-ax-cli[baseten]'`,
+#    python 3.12+, and an `hf_access_token` secret in your baseten workspace).
+#    `--loops auto` (default) trains on serverless loops, billed per token, when baseten's
+#    capabilities endpoint says the base model runs serverless, else on a dedicated gpu billed per minute
+ax post-train train --base-model Qwen/Qwen3.5-9B \
+  --output-model my-model --epochs 1 --confirm --dir ./post-train
+ax post-train plan --base-model Qwen/Qwen3.6-35B-A3B                 # serverless estimate
+ax post-train train --base-model Qwen/Qwen3.6-35B-A3B --loops serverless \
+  --output-model my-model --confirm --dir ./post-train               # fail instead of falling back
+#    a fireworks managed job created before the retirement is still resumable:
+ax post-train train --provider fireworks --resume --dir ./post-train
+
+# 5. bring the adapter online on one gpu, run the holdout, log an experiment,
+#    grade it with your evaluator, then take the gpu down. nothing expires on
+#    its own: a deployment bills until undeploy deletes it
+ax post-train deploy --confirm --dir ./post-train
+ax post-train eval --name my-model-holdout --evaluator <EVALUATOR_ID> --confirm --dir ./post-train
+ax post-train undeploy --dir ./post-train
+ax post-train shapes accounts/<acct>/models/my-model   # fireworks only: validated shapes for a model
+
+# or all of the above, resumable, with undeploy in a finally block
+ax post-train run my-project --space <SPACE_ID> --filter "<span filter>" \
+  --evaluator <EVALUATOR_ID> --name my-model --confirm
+```
+
+`--target tool-call` renders the recorded tool call as JSON text in the
+assistant turn, which lets small bases without native tool parsing learn it;
+`--target assistant` keeps plain text replies; `--target any` keeps both.
+`train --rl` prints the reinforcement-learning follow-up (Fireworks Training
+API) and exits; RL is not part of this chain yet.
+
+Provider differences: Baseten Loops runs the trainer on serverless capacity
+(billed per training token, for the models in Baseten's serverless catalog,
+which `train` reads live from the capabilities endpoint and `ax post-train
+doctor` lists from the built-in copy) or on a dedicated GPU (billed per
+minute while it is up); `--loops auto` picks serverless when the base model
+allows it and records the capacity used as `baseten_loops` in the manifest.
+`train` always blocks until done and deactivates the trainer in a `finally`.
+Fireworks managed SFT was billed per training token and takes no new jobs;
+its existing jobs and models still deploy and evaluate. On both providers
+the eval deployment is a dedicated GPU that bills until `undeploy` deletes
+it, and `deploy` records the deployment id before waiting for it to come up
+so an interrupted deploy can still be torn down; re-running `deploy` or
+`run` waits for that deployment instead of creating another. Baseten
+training records its Loops run id the same way, and the next `train` or
+`run` deactivates a trainer an interrupted run left up. `export` and
+`build` refuse while a deployment or unfinished job is recorded, and
+otherwise clear the dataset, model and experiment ids built from the old
+tasks. The served-model id is
+`<model_id>/<deployment_id>#<checkpoint>` on Baseten and
+`<model>#accounts/<acct>/deployments/<id>` on Fireworks.
+
 ### Prompts
 
 Manage versioned prompt templates with label-based deployment:
