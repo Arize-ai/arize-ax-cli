@@ -1,14 +1,18 @@
 """Tests for task CLI commands."""
 
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import typer
 from arize.tasks.types import TaskType
 from typer.testing import CliRunner
 
 from ax.commands.tasks import (
     _build_evaluators,
+    _build_query_filters,
     _build_run_configuration,
     _parse_comma_separated_ids,
     app,
@@ -125,6 +129,45 @@ class TestBuildEvaluators:
 
         with pytest.raises(typer.BadParameter, match="non-empty JSON array"):
             _build_evaluators([])
+
+
+class TestBuildQueryFilters:
+    """Tests for the _build_query_filters helper."""
+
+    @pytest.mark.unit
+    def test_valid_query_filters(self) -> None:
+        """Each entry is parsed into a TaskQueryFilter, in order."""
+        result = _build_query_filters(
+            [
+                {"id": "A", "filter": "span_kind = CHAIN"},
+                {"id": "B", "filter": "span_kind = LLM"},
+            ]
+        )
+        assert [(f.id, f.filter) for f in result] == [
+            ("A", "span_kind = CHAIN"),
+            ("B", "span_kind = LLM"),
+        ]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("parsed", [{"id": "A", "filter": "x"}, []])
+    def test_non_list_or_empty_raises(
+        self, parsed: dict[str, str] | list[dict[str, str]]
+    ) -> None:
+        """A non-list or empty list raises BadParameter."""
+        with pytest.raises(typer.BadParameter, match="non-empty JSON array"):
+            _build_query_filters(parsed)  # type: ignore[arg-type]
+
+    @pytest.mark.unit
+    def test_invalid_entry_raises(self) -> None:
+        """Entry with invalid id raises BadParameter."""
+        with pytest.raises(
+            typer.BadParameter, match="Failed to parse query filters"
+        ) as exc_info:
+            _build_query_filters([{"id": "Z", "filter": "x"}])
+        message = str(exc_info.value)
+        assert "id: Value error" in message
+        assert "TaskQueryFilter" not in message
+        assert "errors.pydantic.dev" not in message
 
 
 class TestBuildRunConfiguration:
@@ -706,6 +749,239 @@ class TestCreateTask:
 
 
 # ---------------------------------------------------------------------------
+# ax tasks create — MSQ shape
+# ---------------------------------------------------------------------------
+
+
+class TestCreateTaskMSQ:
+    """Tests for MSQ (trace/session) fields on 'ax tasks create'."""
+
+    _EVALUATORS_JSON = (
+        '[{"evaluator_id": "ev-1", "query_mappings": '
+        '[{"variable_name": "input", "query_ids": ["A"], '
+        '"attribute_path": "attributes.input.value"}]}]'
+    )
+    _QUERY_FILTERS_JSON = '[{"id": "A", "filter": "span_kind = LLM"}]'
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("command", ["create", "create-evaluation"])
+    def test_query_filter_and_query_filters_mutually_exclusive(
+        self,
+        command: str,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """--query-filter and --query-filters together fail before loading the client."""
+        with patch("ax.commands.tasks.make_client") as make_client:
+            result = cli_runner.invoke(
+                app,
+                [
+                    command,
+                    "--name",
+                    "MSQ Task",
+                    "--task-type",
+                    "TEMPLATE_EVALUATION",
+                    "--evaluators",
+                    self._EVALUATORS_JSON,
+                    "--project",
+                    "proj-1",
+                    "--query-filter",
+                    "score > 0.8",
+                    "--query-filters",
+                    self._QUERY_FILTERS_JSON,
+                ],
+            )
+
+        assert result.exit_code == 2
+        assert (
+            "--query-filter and --query-filters are mutually exclusive"
+            in result.output
+        )
+        make_client.assert_not_called()
+        mock_client.tasks.create_evaluation_task.assert_not_called()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("flag", "value"),
+        [
+            ("--query-filters", _QUERY_FILTERS_JSON),
+            ("--expression", "A AND B"),
+        ],
+    )
+    def test_run_experiment_rejects_msq_flags(
+        self,
+        flag: str,
+        value: str,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """Run-experiment tasks reject multi-span query flags with a usage error."""
+        result = cli_runner.invoke(
+            app,
+            [
+                "create",
+                "--name",
+                "Exp Task",
+                "--task-type",
+                "RUN_EXPERIMENT",
+                "--dataset",
+                "ds-1",
+                "--run-configuration",
+                _RUN_CONFIG_JSON,
+                flag,
+                value,
+            ],
+        )
+        assert result.exit_code == 2
+        assert f"{flag} is not valid for run_experiment tasks" in result.output
+        mock_client.tasks.create_run_experiment_task.assert_not_called()
+
+
+class TestTaskMSQInputs:
+    """Multi-span query inputs use the same payload across task commands."""
+
+    _QUERY_FILTERS_JSON = (
+        '[{"id": "A", "filter": "span_kind = \'RETRIEVER\'"}, '
+        '{"id": "B", "filter": "span_kind = \'LLM\'"}]'
+    )
+    _EVALUATORS_JSON = (
+        '[{"evaluator_id": "ev-1", "query_mappings": '
+        '[{"variable_name": "context", "query_ids": ["A"], '
+        '"attribute_path": "attributes.input.value"}, '
+        '{"variable_name": "answer", "query_ids": ["B"], '
+        '"attribute_path": "attributes.output.value"}]}]'
+    )
+
+    @staticmethod
+    def _command_args(
+        command: str, mock_client: MagicMock
+    ) -> tuple[list[str], MagicMock]:
+        if command == "update":
+            return [command, "task-1"], mock_client.tasks.update
+        return [
+            command,
+            "--name",
+            "MSQ Task",
+            "--task-type",
+            "TEMPLATE_EVALUATION",
+            "--project",
+            "proj-1",
+        ], mock_client.tasks.create_evaluation_task
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "command", ["create", "create-evaluation", "update"]
+    )
+    @pytest.mark.parametrize("source", ["inline", "path", "@path"])
+    def test_filters_and_mappings_forwarded(
+        self,
+        command: str,
+        source: str,
+        tmp_path: Path,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """Inline and file inputs preserve the query expression and evaluator mappings."""
+        if source == "inline":
+            filters = self._QUERY_FILTERS_JSON
+            evaluators = self._EVALUATORS_JSON
+        else:
+            filters_path = tmp_path / "filters.json"
+            filters_path.write_text(self._QUERY_FILTERS_JSON)
+            evaluators_path = tmp_path / "evaluators.json"
+            evaluators_path.write_text(self._EVALUATORS_JSON)
+            prefix = "@" if source == "@path" else ""
+            filters = f"{prefix}{filters_path}"
+            evaluators = f"{prefix}{evaluators_path}"
+
+        args, sdk_method = self._command_args(command, mock_client)
+        sdk_method.return_value = _make_task()
+        args.extend(
+            [
+                "--query-filters",
+                filters,
+                "--expression",
+                "A AND B",
+                "--evaluators",
+                evaluators,
+            ]
+        )
+
+        result = cli_runner.invoke(app, args)
+
+        assert result.exit_code == 0, result.output
+        call_kwargs = sdk_method.call_args.kwargs
+        assert call_kwargs["query_filters"].to_dict() == {
+            "filters": json.loads(self._QUERY_FILTERS_JSON),
+            "expression": "A AND B",
+        }
+        assert [e.to_dict() for e in call_kwargs["evaluators"]] == json.loads(
+            self._EVALUATORS_JSON
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "command", ["create", "create-evaluation", "update"]
+    )
+    def test_expression_requires_query_filters(
+        self,
+        command: str,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """An expression without its query filters is a usage error."""
+        args, sdk_method = self._command_args(command, mock_client)
+        args.extend(
+            [
+                "--evaluators",
+                self._EVALUATORS_JSON,
+                "--expression",
+                "A AND B",
+            ]
+        )
+
+        result = cli_runner.invoke(app, args)
+
+        assert result.exit_code == 2
+        assert (
+            "--expression requires --query-filters to be provided"
+            in result.output
+        )
+        sdk_method.assert_not_called()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "command", ["create", "create-evaluation", "update"]
+    )
+    def test_invalid_query_filters_json_rejected(
+        self,
+        command: str,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """Malformed --query-filters JSON exits non-zero without calling the SDK."""
+        args, sdk_method = self._command_args(command, mock_client)
+        args.extend(
+            [
+                "--evaluators",
+                self._EVALUATORS_JSON,
+                "--query-filters",
+                "not-json",
+            ]
+        )
+
+        result = cli_runner.invoke(app, args)
+
+        assert result.exit_code != 0
+        sdk_method.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # ax tasks create-evaluation
 # ---------------------------------------------------------------------------
 
@@ -1162,6 +1438,58 @@ class TestUpdateTask:
             task="tid",
             query_filter="score > 0.8",
         )
+
+    @pytest.mark.unit
+    def test_query_filter_and_query_filters_mutually_exclusive(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """A non-empty --query-filter cannot be combined with --query-filters."""
+        result = cli_runner.invoke(
+            app,
+            [
+                "update",
+                "tid",
+                "--query-filter",
+                "score > 0.8",
+                "--query-filters",
+                '[{"id": "A", "filter": "span_kind = LLM"}]',
+            ],
+        )
+        assert result.exit_code == 2
+        assert (
+            "--query-filter and --query-filters are mutually exclusive"
+            in result.output
+        )
+        mock_client.tasks.update.assert_not_called()
+
+    @pytest.mark.unit
+    def test_clear_query_filter_while_setting_query_filters(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """`--query-filter ""` clears the legacy filter alongside new --query-filters."""
+        mock_client.tasks.update.return_value = _make_task()
+
+        result = cli_runner.invoke(
+            app,
+            [
+                "update",
+                "tid",
+                "--query-filter",
+                "",
+                "--query-filters",
+                '[{"id": "A", "filter": "span_kind = LLM"}]',
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        call_kw = mock_client.tasks.update.call_args.kwargs
+        assert call_kw["query_filter"] is None
+        assert [f.id for f in call_kw["query_filters"].filters] == ["A"]
 
     @pytest.mark.unit
     def test_update_run_configuration(

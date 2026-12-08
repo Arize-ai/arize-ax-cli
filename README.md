@@ -1909,6 +1909,39 @@ ax tasks create-evaluation \
   --evaluators '[{"evaluator_id": "<id>"}]' \
   --project <project>
 
+# ── Multi-span query filters (trace / session evaluators) ─────────────────────
+# Trace/session evaluation tasks use named task-level query filters
+# (--query-filters, 1-5 entries) plus an --expression combining them, and each
+# evaluator maps its variables to those queries via query_mappings
+# (instead of the span-shape query_filter / column_mappings). --expression is
+# optional with a single query and required with two or more.
+ax tasks create \
+  --name "Retrieval Relevance" \
+  --task-type TEMPLATE_EVALUATION \
+  --query-filters '[{"id": "A", "filter": "span_kind = '\''RETRIEVER'\''"},
+                    {"id": "B", "filter": "span_kind = '\''LLM'\''"}]' \
+  --expression "A AND B" \
+  --evaluators '[{"evaluator_id": "<id>", "query_mappings": [
+      {"variable_name": "context", "query_ids": ["A"], "attribute_path": "attributes.input.value"},
+      {"variable_name": "answer",  "query_ids": ["B"], "attribute_path": "attributes.output.value"}
+    ]}]' \
+  --project <project>
+
+# Single query: --expression may be omitted (the one query is the filter)
+ax tasks create \
+  --name "LLM Output Check" \
+  --task-type TEMPLATE_EVALUATION \
+  --query-filters '[{"id": "A", "filter": "span_kind = '\''LLM'\''"}]' \
+  --evaluators '[{"evaluator_id": "<id>", "query_mappings": [
+      {"variable_name": "answer", "query_ids": ["A"], "attribute_path": "attributes.output.value"}
+    ]}]' \
+  --project <project>
+
+# query-filters and evaluators also accept file paths or @file.json
+ax tasks create --name "From file" --task-type TEMPLATE_EVALUATION \
+  --query-filters @filters.json --expression "A AND B" \
+  --evaluators @evaluators.json --project <project>
+
 # Run Decision Judge evaluators on a project's spans (project only; see Decision Judge evaluators)
 ax tasks create-evaluation \
   --name "Support Quality" \
@@ -1947,6 +1980,14 @@ ax tasks update <task> --is-continuous
 ax tasks update <task> --query-filter "attributes.env = 'prod'"
 ax tasks update <task> --query-filter ""    # clear the task-level query filter
 ax tasks update <task> --evaluators '[{"evaluator_id": "<id>"}]'
+
+# Update the multi-span query shape on a trace/session task (resubmit the
+# evaluators with their query_mappings alongside the new query-filters)
+ax tasks update <task> \
+  --query-filters '[{"id": "A", "filter": "span_kind = '\''LLM'\''"}]' \
+  --evaluators '[{"evaluator_id": "<id>", "query_mappings": [
+      {"variable_name": "answer", "query_ids": ["A"], "attribute_path": "attributes.output.value"}
+    ]}]'
 
 # Update the run configuration on a run_experiment task
 ax tasks update <task> --run-configuration @new_config.json
@@ -2006,7 +2047,7 @@ ax tasks wait-for-run <run-id> [--poll-interval 5] [--timeout 600]
 | Option | Description |
 | --- | --- |
 | `--name`, `-n` | Task name (must be unique within the space) |
-| `--task-type` | `template_evaluation`, `code_evaluation`, `decision_judge_evaluation`, or `run_experiment` |
+| `--task-type` | `TEMPLATE_EVALUATION`, `CODE_EVALUATION`, `DECISION_JUDGE_EVALUATION`, or `RUN_EXPERIMENT` (`create` only) |
 | `--evaluators` | JSON array of evaluator configs (evaluation tasks only). Get IDs via `ax evaluators list`. Example: `[{"evaluator_id": "<id>", "query_filter": null, "column_mappings": null}]` |
 | `--run-configuration` | JSON object or `@file.json` with the run configuration (`run_experiment` tasks only) |
 | `--project` | Project name or ID; mutually exclusive with `--dataset` (evaluation tasks only). Required for `decision_judge_evaluation` |
@@ -2015,7 +2056,9 @@ ax tasks wait-for-run <run-id> [--poll-interval 5] [--timeout 600]
 | `--experiment-ids` | Comma-separated experiment IDs (evaluation tasks, dataset-based only; not valid for `decision_judge_evaluation`) |
 | `--sampling-rate` | Fraction of data to evaluate (0–1); project evaluation tasks only |
 | `--is-continuous` / `--no-continuous` | Run continuously on incoming data (evaluation tasks only) |
-| `--query-filter` | Task-level filter applied to all evaluators (evaluation tasks only) |
+| `--query-filter` | Task-level filter applied to all evaluators (span shape); mutually exclusive with `--query-filters` |
+| `--query-filters` | JSON array, file path, or `@file.json` of 1–5 named filters for trace/session evaluation tasks; mutually exclusive with `--query-filter` |
+| `--expression` | Boolean expression over `--query-filters` IDs, such as `A AND B`; optional for one query, required for two or more |
 
 **`create-run-experiment` options:**
 

@@ -5,6 +5,7 @@ import shutil
 import sys
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -81,12 +82,19 @@ def _span_label(span: Span, *, full_span_id: bool) -> str:
     if not full_span_id:
         span_id = span_id[:7]
     span_id = escape(span_id)
-    kind = span.kind.value if span.kind is not None else "UNKNOWN"
-    kind_style = _style_for_kind(kind)
-    status = span.status_code.value if span.status_code else "OK"
-    status_symbol = "[red]✗[/red]" if status == "ERROR" else "[green]✓[/green]"
+    kind = span.kind if span.kind is not None else "UNKNOWN"
+    kind_str = kind.value if isinstance(kind, Enum) else kind
+    kind_style = _style_for_kind(kind_str)
+    status = span.status_code or "OK"
+    status_str = status.value if isinstance(status, Enum) else status
+    if status_str == "ERROR":
+        status_symbol = "[red]✗[/red]"
+    elif status_str in ("OK", "UNSET"):
+        status_symbol = "[green]✓[/green]"
+    else:
+        status_symbol = f"[dim]? {escape(status_str)}[/dim]"
     return (
-        f"[dim]{span_id}[/dim] ([{kind_style}]{escape(kind)}[/{kind_style}]) "
+        f"[dim]{span_id}[/dim] ([{kind_style}]{escape(kind_str)}[/{kind_style}]) "
         f"{status_symbol} {escape(span.name or 'Unnamed span')} - "
         f"{_format_duration_milliseconds(span)}"
     )

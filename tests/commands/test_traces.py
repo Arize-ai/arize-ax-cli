@@ -18,9 +18,25 @@ from typer.testing import CliRunner
 from ax.commands.traces import (
     _append_span_tree_lines,
     _build_trace_id_in_filter,
+    _span_label,
     _trace_lines,
     app,
 )
+
+
+@pytest.mark.unit
+def test_span_label_renders_unfamiliar_kind_and_status() -> None:
+    span = MagicMock()
+    span.context.span_id = "future-span"
+    span.kind = "FUTURE_KIND"
+    span.status_code = "FUTURE_STATUS"
+    span.name = "Future span"
+    span.start_time = span.end_time = None
+
+    label = _span_label(span, full_span_id=True)
+
+    assert "[white]FUTURE_KIND[/white]" in label
+    assert "[dim]? FUTURE_STATUS[/dim]" in label
 
 
 class _LimitModel(BaseModel):

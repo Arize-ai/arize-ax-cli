@@ -398,7 +398,7 @@ class TestUpdateRole:
     def test_update_name_only(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
-        """Update with --name only should set name and leave permissions as None."""
+        """A name-only update should omit the description."""
         mock_client.roles.update.return_value = _make_role(name="New Name")
         result = _invoke(
             [
@@ -418,13 +418,14 @@ class TestUpdateRole:
         assert call_kwargs["role"] == _ROLE_ID
         assert call_kwargs["name"] == "New Name"
         assert call_kwargs["permissions"] is None
+        assert "description" not in call_kwargs
 
     def test_update_permissions_replaces_all(
         self, mock_config: MagicMock, mock_client: MagicMock
     ) -> None:
         """--permissions flag should replace the full permission set on the role."""
         mock_client.roles.update.return_value = _make_role()
-        _invoke(
+        result = _invoke(
             [
                 "roles",
                 "update",
@@ -435,9 +436,30 @@ class TestUpdateRole:
             mock_config,
             mock_client,
         )
+        assert result.exit_code == 0, result.output
         call_kwargs = mock_client.roles.update.call_args.kwargs
         assert call_kwargs["permissions"] is not None
         assert len(call_kwargs["permissions"]) == 2
+        assert "description" not in call_kwargs
+
+    def test_update_description(
+        self, mock_config: MagicMock, mock_client: MagicMock
+    ) -> None:
+        """An explicit description should be forwarded to the SDK."""
+        description = "Updated description"
+        mock_client.roles.update.return_value = _make_role()
+        result = _invoke(
+            ["roles", "update", _ROLE_ID, "--description", description],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 0, result.output
+        mock_client.roles.update.assert_called_once_with(
+            role=_ROLE_ID,
+            name=None,
+            description=description,
+            permissions=None,
+        )
 
     def test_update_requires_at_least_one_field(
         self, mock_config: MagicMock, mock_client: MagicMock

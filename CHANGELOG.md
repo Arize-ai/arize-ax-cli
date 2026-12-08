@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.43.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.42.0...arize-ax-cli/v0.43.0) (2026-12-08)
+
+
+### 🎁 New Features
+
+* **tasks:** trace and session evaluation tasks can combine several span filters. `ax tasks create`, `create-evaluation` and `update` accept `--query-filters` (1 to 5 named filters) and `--expression` (for example `"A AND B"`). ([#75391](https://github.com/Arize-ai/arize/issues/75391)) ([0006b7e](https://github.com/Arize-ai/arize/commit/0006b7e047c00e16701d86c846ec8cd981458654))
+* **roles:** roles are promoted to stable. The CLI now requires `arize==8.69.0`. ([#96916](https://github.com/Arize-ai/arize/issues/96916)) ([1ff0721](https://github.com/Arize-ai/arize/commit/1ff0721dbcece7a01d2a388765dc653a9439cf8e))
+
+
+### 🐛 Bug Fixes
+
+* **roles:** `ax roles update` keeps the description when `--description` is not given. Before, renaming a role or replacing its permissions cleared its description. ([#96916](https://github.com/Arize-ai/arize/issues/96916)) ([1ff0721](https://github.com/Arize-ai/arize/commit/1ff0721dbcece7a01d2a388765dc653a9439cf8e))
+* **traces:** `ax traces` no longer fails on a span kind or status code that the CLI does not know. It shows the value as text. ([#96916](https://github.com/Arize-ai/arize/issues/96916)) ([1ff0721](https://github.com/Arize-ai/arize/commit/1ff0721dbcece7a01d2a388765dc653a9439cf8e))
+
 ## [0.42.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.41.0...arize-ax-cli/v0.42.0) (2026-12-02)
 
 

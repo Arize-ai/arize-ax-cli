@@ -38,6 +38,7 @@ pytestmark = [
 
 _UNIQUE = uuid.uuid4().hex[:8]
 _ROLE_NAME = f"ax-cli-test-role-{_UNIQUE}"
+_ROLE_DESCRIPTION = "Description to preserve during partial updates"
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +54,8 @@ def created_role_id() -> Generator[str, None, None]:
         "create",
         "--name",
         _ROLE_NAME,
+        "--description",
+        _ROLE_DESCRIPTION,
         "--permissions",
         "PROJECT_READ",
         "--output",
@@ -109,6 +112,7 @@ class TestRolesIntegration:
         new_name = f"{_ROLE_NAME}-updated"
         data = ax_json("roles", "update", created_role_id, "--name", new_name)
         assert data.get("id") == created_role_id
+        assert data.get("description") == _ROLE_DESCRIPTION
 
         # Rename back so other tests still find the role by name
         ax("roles", "update", created_role_id, "--name", _ROLE_NAME)
@@ -123,6 +127,7 @@ class TestRolesIntegration:
             "PROJECT_READ,DATASET_READ",
         )
         assert data.get("id") == created_role_id
+        assert data.get("description") == _ROLE_DESCRIPTION
 
     def test_delete_by_name(self) -> None:
         """Roles delete should work when passed a role name."""

@@ -1,6 +1,6 @@
 """Role management commands."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from arize.roles.types import Permission
@@ -320,14 +320,17 @@ def update_role(
         output if output else config.output.format
     )
 
+    update_kwargs: dict[str, Any] = {
+        "role": role,
+        "name": new_name,
+        "permissions": parsed_permissions,
+    }
+    if description is not None:
+        update_kwargs["description"] = description
+
     try:
         with spinner("Updating role", success_msg="Role updated successfully"):
-            updated_role = client.roles.update(
-                role=role,
-                name=new_name,
-                description=description,
-                permissions=parsed_permissions,
-            )
+            updated_role = client.roles.update(**update_kwargs)
     except Exception as e:
         raise APIError(f"Failed to update role: {e}") from e
     else:

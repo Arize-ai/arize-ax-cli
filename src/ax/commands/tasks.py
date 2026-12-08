@@ -8,11 +8,15 @@ from arize.tasks.types import (
     RunConfigurationRequest,
     RunStatus,
     TaskEvaluatorInput,
+    TaskQueryFilter,
+    TaskQueryFilters,
     TaskType,
 )
+from pydantic import ValidationError
 
 from ax.core.client_factory import make_client
 from ax.core.decorators import handle_errors
+from ax.core.error_formatter import format_validation_error
 from ax.core.exceptions import APIError, UsageError
 from ax.core.output import output_data
 from ax.utils.console import (
@@ -74,6 +78,59 @@ def _build_run_configuration(
             "Failed to parse run configuration: result was None"
         )
     return result  # type: ignore[return-value]
+
+
+def _build_query_filters(
+    parsed: dict[str, Any] | list[dict[str, Any]],
+) -> list[TaskQueryFilter]:
+    """Parse a JSON array into a list of TaskQueryFilter objects."""
+    if not isinstance(parsed, list) or not parsed:
+        raise typer.BadParameter(
+            "--query-filters must be a non-empty JSON array of "
+            '{"id", "filter"} objects'
+        )
+    try:
+        filters = [TaskQueryFilter.from_dict(f) for f in parsed]
+    except ValidationError as exc:
+        raise typer.BadParameter(
+            f"Failed to parse query filters: {format_validation_error(exc)}"
+        ) from exc
+
+    none_indices = [i for i, f in enumerate(filters) if f is None]
+    if none_indices:
+        raise typer.BadParameter(
+            f"Failed to parse query filter(s) at index(es): {none_indices}"
+        )
+    return filters  # type: ignore[return-value]
+
+
+def _validate_query_filter_flags(
+    *,
+    query_filter: str | None,
+    query_filters: str | None,
+    expression: str | None,
+) -> None:
+    """Reject invalid combinations of the task-level query filter flags."""
+    if query_filter and query_filters is not None:
+        raise UsageError(
+            "--query-filter and --query-filters are mutually exclusive"
+        )
+    if expression is not None and query_filters is None:
+        raise UsageError("--expression requires --query-filters to be provided")
+
+
+def _load_query_filters(
+    query_filters: str | None, expression: str | None
+) -> TaskQueryFilters | None:
+    """Build TaskQueryFilters from the --query-filters and --expression flags."""
+    if query_filters is None:
+        return None
+    return TaskQueryFilters(
+        filters=_build_query_filters(
+            load_json(query_filters.removeprefix("@"))
+        ),
+        expression=expression,
+    )
 
 
 def _validate_decision_judge_task_flags(
@@ -275,12 +332,16 @@ def create_task(
             help=(
                 "JSON array of evaluator configs (evaluation tasks only). "
                 "Find evaluator IDs with `ax evaluators list`. "
-                'Example: \'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
+                'Span shape example: \'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
                 '"query_filter": "tag[environment] = \'production\'", '
                 '"column_mappings": {"input": "user_query", "output": "model_response"}}]\'. '
-                "Fields: evaluator_id (required, base64 ID from ax evaluators list), "
-                "query_filter (optional per-evaluator filter string), "
-                "column_mappings (optional dict remapping column names). "
+                "Trace/session shape example (use with --query-filters): "
+                '\'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
+                '"query_mappings": [{"variable_name": "input", '
+                '"query_ids": ["A"], "attribute_path": "attributes.input.value"}]}]\'. '
+                "Fields: evaluator_id (required), query_filter (optional, span shape), "
+                "column_mappings (optional, span shape), "
+                "query_mappings (optional, trace/session shape). "
                 "[required for evaluation tasks]"
             ),
         ),
@@ -349,7 +410,36 @@ def create_task(
         str | None,
         typer.Option(
             "--query-filter",
-            help="Task-level query filter applied to all evaluators (evaluation tasks only)",
+            help=(
+                "Task-level query filter applied to all evaluators "
+                "(span shape, evaluation tasks only). "
+                "Mutually exclusive with --query-filters."
+            ),
+        ),
+    ] = None,
+    query_filters: Annotated[
+        str | None,
+        typer.Option(
+            "--query-filters",
+            help=(
+                "JSON array (or @file.json) of named task-level query filters "
+                "for trace/session evaluation tasks (1-5 entries). "
+                'Example: \'[{"id": "A", "filter": "span_kind = CHAIN"}, '
+                '{"id": "B", "filter": "span_kind = LLM"}]\'. '
+                "Mutually exclusive with --query-filter."
+            ),
+        ),
+    ] = None,
+    expression: Annotated[
+        str | None,
+        typer.Option(
+            "--expression",
+            help=(
+                'Boolean expression over --query-filters ids (e.g. "A AND B"). '
+                "Optional when exactly one query filter is declared; "
+                "required when two or more are. "
+                "Only valid with --query-filters."
+            ),
         ),
     ] = None,
     output: Annotated[
@@ -372,8 +462,8 @@ def create_task(
 
     Run-experiment tasks (RUN_EXPERIMENT) require --name, --task-type,
     --dataset, and --run-configuration. The flags --evaluators, --project,
-    --experiment-ids, --sampling-rate, --is-continuous, and --query-filter are
-    not valid for this task type.
+    --experiment-ids, --sampling-rate, --is-continuous, --query-filter,
+    --query-filters, and --expression are not valid for this task type.
     """
     setup_logging(verbose)
 
@@ -395,6 +485,8 @@ def create_task(
                 "--sampling-rate": sampling_rate,
                 "--is-continuous": is_continuous,
                 "--query-filter": query_filter,
+                "--query-filters": query_filters,
+                "--expression": expression,
             }
             rejected = [k for k, v in eval_only_flags.items() if v is not None]
             if rejected:
@@ -436,6 +528,12 @@ def create_task(
             if sampling_rate is not None and not (0.0 <= sampling_rate <= 1.0):
                 raise UsageError("--sampling-rate must be between 0.0 and 1.0")
 
+    _validate_query_filter_flags(
+        query_filter=query_filter,
+        query_filters=query_filters,
+        expression=expression,
+    )
+
     client, config = make_client()
     output_format, output_file = parse_output_option(
         output if output else config.output.format
@@ -456,7 +554,12 @@ def create_task(
                     )
                 case _:
                     parsed_evaluators = _build_evaluators(
-                        load_json(evaluators)  # type: ignore[arg-type]
+                        load_json(
+                            evaluators.removeprefix("@")  # type: ignore[union-attr]
+                        )
+                    )
+                    query_filters_obj = _load_query_filters(
+                        query_filters, expression
                     )
                     task = client.tasks.create_evaluation_task(
                         name=name,
@@ -471,6 +574,7 @@ def create_task(
                         sampling_rate=sampling_rate,
                         is_continuous=is_continuous,
                         query_filter=query_filter,
+                        query_filters=query_filters_obj,
                     )
     except (typer.BadParameter, UsageError):
         raise
@@ -508,10 +612,15 @@ def create_evaluation_task_cmd(
             help=(
                 "JSON array of evaluator configs. Find evaluator IDs with "
                 "`ax evaluators list`. "
-                'Example: \'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
+                'Span shape example: \'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
                 '"column_mappings": {"input": "user_query", "output": "model_response"}}]\'. '
-                "Fields: evaluator_id (required), query_filter (optional), "
-                "column_mappings (optional)."
+                "Trace/session shape example (use with --query-filters): "
+                '\'[{"evaluator_id": "RXZhbaGWx9yOjEyMzQ1", '
+                '"query_mappings": [{"variable_name": "input", '
+                '"query_ids": ["A"], "attribute_path": "attributes.input.value"}]}]\'. '
+                "Fields: evaluator_id (required), query_filter (optional, span shape), "
+                "column_mappings (optional, span shape), "
+                "query_mappings (optional, trace/session shape)."
             ),
         ),
     ],
@@ -562,7 +671,35 @@ def create_evaluation_task_cmd(
         str | None,
         typer.Option(
             "--query-filter",
-            help="Task-level query filter applied to all evaluators",
+            help=(
+                "Task-level query filter applied to all evaluators "
+                "(span shape). Mutually exclusive with --query-filters."
+            ),
+        ),
+    ] = None,
+    query_filters: Annotated[
+        str | None,
+        typer.Option(
+            "--query-filters",
+            help=(
+                "JSON array (or @file.json) of named task-level query filters "
+                "for trace/session evaluation tasks (1-5 entries). "
+                'Example: \'[{"id": "A", "filter": "span_kind = CHAIN"}, '
+                '{"id": "B", "filter": "span_kind = LLM"}]\'. '
+                "Mutually exclusive with --query-filter."
+            ),
+        ),
+    ] = None,
+    expression: Annotated[
+        str | None,
+        typer.Option(
+            "--expression",
+            help=(
+                'Boolean expression over --query-filters ids (e.g. "A AND B"). '
+                "Optional when exactly one query filter is declared; "
+                "required when two or more are. "
+                "Only valid with --query-filters."
+            ),
         ),
     ] = None,
     output: Annotated[
@@ -607,12 +744,21 @@ def create_evaluation_task_cmd(
         if sampling_rate is not None and not (0.0 <= sampling_rate <= 1.0):
             raise UsageError("--sampling-rate must be between 0.0 and 1.0")
 
+    _validate_query_filter_flags(
+        query_filter=query_filter,
+        query_filters=query_filters,
+        expression=expression,
+    )
+
     client, config = make_client()
     output_format, output_file = parse_output_option(
         output if output else config.output.format
     )
 
-    parsed_evaluators = _build_evaluators(load_json(evaluators))
+    parsed_evaluators = _build_evaluators(
+        load_json(evaluators.removeprefix("@"))
+    )
+    query_filters_obj = _load_query_filters(query_filters, expression)
 
     try:
         with spinner("Creating task", success_msg="Task created successfully"):
@@ -627,6 +773,7 @@ def create_evaluation_task_cmd(
                 sampling_rate=sampling_rate,
                 is_continuous=is_continuous,
                 query_filter=query_filter,
+                query_filters=query_filters_obj,
             )
     except (typer.BadParameter, UsageError):
         raise
@@ -750,8 +897,31 @@ def update_task(
         typer.Option(
             "--query-filter",
             help=(
-                "Task-level query filter (evaluation tasks only). Pass an empty string with "
-                '`--query-filter ""` to clear the existing filter.'
+                "Task-level query filter for span-granularity tasks. "
+                'Pass an empty string with `--query-filter ""` to clear. '
+                "Mutually exclusive with --query-filters."
+            ),
+        ),
+    ] = None,
+    query_filters: Annotated[
+        str | None,
+        typer.Option(
+            "--query-filters",
+            help=(
+                "JSON array (or @file.json) replacing the task-level named "
+                "query filters for trace/session tasks (1-5 entries). "
+                'Example: \'[{"id": "A", "filter": "span_kind = CHAIN"}]\'. '
+                "Mutually exclusive with --query-filter."
+            ),
+        ),
+    ] = None,
+    expression: Annotated[
+        str | None,
+        typer.Option(
+            "--expression",
+            help=(
+                'Boolean expression over --query-filters ids (e.g. "A AND B"). '
+                "Only valid with --query-filters."
             ),
         ),
     ] = None,
@@ -822,8 +992,20 @@ def update_task(
             None if query_filter == "" else query_filter
         )
         has_field = True
+    _validate_query_filter_flags(
+        query_filter=query_filter,
+        query_filters=query_filters,
+        expression=expression,
+    )
+    if query_filters is not None:
+        update_kwargs["query_filters"] = _load_query_filters(
+            query_filters, expression
+        )
+        has_field = True
     if evaluators is not None:
-        update_kwargs["evaluators"] = _build_evaluators(load_json(evaluators))
+        update_kwargs["evaluators"] = _build_evaluators(
+            load_json(evaluators.removeprefix("@"))
+        )
         has_field = True
     if run_configuration is not None:
         update_kwargs["run_configuration"] = _build_run_configuration(
