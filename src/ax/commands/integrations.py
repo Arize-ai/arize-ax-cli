@@ -155,6 +155,10 @@ ModelNamesOpt = Annotated[
         "--model-name", help="Custom model name (repeat for multiple)"
     ),
 ]
+ClearModelNamesOpt = Annotated[
+    bool,
+    typer.Option("--clear-model-names", help="Remove all custom model names"),
+]
 DefaultModelsOpt = Annotated[
     bool | None,
     typer.Option(
@@ -345,9 +349,9 @@ def list_integrations(
         typer.Option(
             "--provider",
             help=(
-                "Filter LLM integrations by provider. TYPE_SAFE_AI, "
-                "PERPLEXITY, and CLOUDFLARE integrations (used by Decision "
-                "Judge) are listed only when this is set"
+                "Filter LLM integrations by provider. AZURE_OPEN_AI and "
+                "the Decision Judge providers TYPE_SAFE_AI, PERPLEXITY, "
+                "and CLOUDFLARE require an explicit provider filter."
             ),
             case_sensitive=False,
         ),
@@ -631,6 +635,39 @@ def create_openai_llm(
         "create_openai_llm_integration",
         name,
         api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@create_llm_app.command("azure-openai")
+@handle_errors
+def create_azure_openai_llm(
+    name: CreateNameOpt,
+    base_url: BaseUrlOpt,
+    api_key: OptionalApiKeyOpt = None,
+    headers: HeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create an Azure OpenAI LLM integration.
+
+    Supply Azure deployment names with --model-name or use --enable-default-models.
+    """
+    _create_llm(
+        "create_azure_openai_llm_integration",
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        headers=headers,
+        model_names=model_names,
+        is_default_models_enabled=is_default_models_enabled,
         function_calling_enabled=function_calling_enabled,
         scopings=scopings,
         output=output,
@@ -1160,18 +1197,20 @@ def _update_llm(
     verbose: bool,
     clear_api_key: bool = False,
     clear_base_url: bool = False,
+    clear_model_names: bool = False,
     **fields: Unpack[_LlmCliFields],
 ) -> None:
     config = _llm_fields(**fields)
-    for field, clear in (
-        ("api_key", clear_api_key),
-        ("base_url", clear_base_url),
+    for field, option, clear, cleared_value in (
+        ("api_key", "--api-key", clear_api_key, None),
+        ("base_url", "--base-url", clear_base_url, None),
+        ("model_names", "--model-name", clear_model_names, []),
     ):
         if clear:
             if field in config:
-                option = field.replace("_", "-")
-                raise UsageError(f"Use either --{option} or --clear-{option}.")
-            config[field] = None
+                clear_option = "--clear-" + field.replace("_", "-")
+                raise UsageError(f"Use either {option} or {clear_option}.")
+            config[field] = cleared_value
     _submit_llm(
         method_name,
         action="update",
@@ -1202,6 +1241,47 @@ def update_openai_llm(
         space,
         name=new_name,
         api_key=api_key,
+        function_calling_enabled=function_calling_enabled,
+        scopings=scopings,
+        output=output,
+        verbose=verbose,
+    )
+
+
+@update_llm_app.command("azure-openai")
+@handle_errors
+def update_azure_openai_llm(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    base_url: OptionalBaseUrlOpt = None,
+    api_key: OptionalApiKeyOpt = None,
+    clear_api_key: ClearApiKeyOpt = False,
+    headers: ClearableHeadersOpt = None,
+    model_names: ModelNamesOpt = None,
+    clear_model_names: ClearModelNamesOpt = False,
+    is_default_models_enabled: DefaultModelsOpt = None,
+    function_calling_enabled: FunctionCallingOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update an Azure OpenAI LLM integration.
+
+    When changing --base-url, replace or clear any stored API key and headers.
+    """
+    _update_llm(
+        "update_azure_openai_llm_integration",
+        name_or_id,
+        space,
+        name=new_name,
+        base_url=base_url,
+        api_key=api_key,
+        clear_api_key=clear_api_key,
+        headers=headers,
+        model_names=model_names,
+        clear_model_names=clear_model_names,
+        is_default_models_enabled=is_default_models_enabled,
         function_calling_enabled=function_calling_enabled,
         scopings=scopings,
         output=output,

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.44.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.43.0...arize-ax-cli/v0.44.0) (2026-12-11)
+
+
+### ⚠️ BREAKING CHANGES
+
+* **integrations:** `ax ai-integrations` is removed. Use `ax integrations`, which manages both LLM and agent integrations. See the [Integrations docs](https://arize.com/docs/api-clients/cli/integrations) for how to switch. ([#98637](https://github.com/Arize-ai/arize/pull/98637)) ([9418035](https://github.com/Arize-ai/arize/commit/9418035273ebdd492530a3468ed673dacb7918a2))
+
+  ```bash
+  ax integrations list --type LLM
+  ax integrations create llm openai --name "OpenAI Prod" --api-key sk-...
+  ax integrations get "OpenAI Prod" --type LLM
+  ```
+
+
+### 🎁 New Features
+
+* **integrations:** add Azure OpenAI with `ax integrations create llm azure-openai` and `ax integrations update llm azure-openai`. To list these integrations, pass `--provider AZURE_OPEN_AI`. ([#97661](https://github.com/Arize-ai/arize/pull/97661)) ([aa99645](https://github.com/Arize-ai/arize/commit/aa9964564753de07234c44b25a75eb8f0ce8ffe8))
+
 ## [0.43.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.42.0...arize-ax-cli/v0.43.0) (2026-12-08)
 
 

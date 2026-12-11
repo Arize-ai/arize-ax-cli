@@ -48,7 +48,6 @@
   - [Supported Shells](#supported-shells)
 - [Commands](#commands)
   - [Global Options](#global-options)
-  - [AI Integrations](#ai-integrations)
   - [Annotation Configs](#annotation-configs)
   - [Annotation Queues](#annotation-queues)
   - [API Keys](#api-keys)
@@ -119,7 +118,6 @@ Official command-line interface for [Arize AI](https://arize.com) - manage your 
 - **Experiment Management**: Run and analyze experiments on your datasets
 - **Project Management**: Organize your projects
 - **API Key Management**: Create, refresh, and revoke API keys
-- **AI Integrations**: Configure external LLM providers (OpenAI, Anthropic, AWS Bedrock, and more)
 - **Prompt Management**: Create and version prompts with label management
 - **Webhook Management**: Create webhooks and subscribe them to prompt and evaluator events
 - **Role Management**: Create, update, and delete custom roles with granular permissions
@@ -642,66 +640,6 @@ Available for all commands:
 > **Note:** `--verbose, -v` is available on each individual subcommand (e.g., `ax datasets list --verbose`) rather than as a top-level flag.
 
 > **Profiles:** Commands always use the active profile. Run `ax profiles use <name>` to switch profiles.
-
-### AI Integrations
-
-> **Note:** `ax ai-integrations` targets the deprecating `/v2/ai-integrations`
-> endpoint. Prefer [`ax integrations`](#integrations), which manages both LLM
-> and agent integrations on the go-forward `/v2/integrations` endpoint.
-
-Configure external LLM providers for use within the Arize platform (for evaluations, online evals, and more):
-
-```bash
-# List AI integrations
-ax ai-integrations list [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
-
-# Get a specific integration
-ax ai-integrations get <integration>
-
-# Create an integration (OpenAI example)
-ax ai-integrations create --name "OpenAI Prod" --provider OPEN_AI \
-  --api-key <key> --model-name gpt-4o --model-name gpt-4o-mini
-
-# Create an integration with custom headers
-ax ai-integrations create --name "Custom LLM" --provider CUSTOM \
-  --base-url https://my-llm.example.com --model-name my-model \
-  --headers '{"X-API-Key": "secret"}'
-
-# Create an AWS Bedrock integration
-ax ai-integrations create --name "Bedrock" --provider AWS_BEDROCK \
-  --provider-metadata '{"role_arn": "arn:aws:iam::123456789:role/MyRole"}' \
-  --enable-default-models
-
-# Create a Cloudflare integration (used only by Decision Judge evaluators)
-ax ai-integrations create --name "Cloudflare" --provider CLOUDFLARE \
-  --api-key <cloudflare-api-token> \
-  --provider-metadata '{"account_id": "<32-character-account-id>"}'
-
-# Update an integration
-ax ai-integrations update <integration> --name "Renamed" --api-key <new-key>
-
-# Delete an integration
-ax ai-integrations delete <integration> [--force]
-```
-
-**Supported providers:**
-
-Every provider except LiteLLM, Fireworks AI, Together AI and DeepSeek needs a model source: `--enable-default-models` and/or one or more `--model-name` flags. Without one, the server rejects the create.
-
-| Provider      | Value           | Notes                                                        |
-| ------------- | --------------- | ------------------------------------------------------------ |
-| OpenAI        | `OPEN_AI`       |                                                              |
-| Azure OpenAI  | `AZURE_OPEN_AI` | Use `--base-url` for the deployment endpoint                 |
-| AWS Bedrock   | `AWS_BEDROCK`   | Requires `--provider-metadata`                               |
-| Vertex AI     | `VERTEX_AI`     | Requires `--provider-metadata`                               |
-| Anthropic     | `ANTHROPIC`     |                                                              |
-| NVIDIA NIM    | `NVIDIA_NIM`    | `--base-url` optional; defaults to NVIDIA's hosted endpoint  |
-| Google Gemini | `GEMINI`        |                                                              |
-| Custom        | `CUSTOM`        | Use `--base-url` for a custom endpoint                       |
-| LiteLLM       | `LITELLM`       | Requires `--base-url` and `--api-key`                        |
-| Fireworks AI  | `FIREWORKS`     | API key only; no `--base-url`                                |
-| Together AI   | `TOGETHER_AI`   | API key only; no `--base-url`                                |
-| DeepSeek      | `DEEP_SEEK`     | API key only; no `--base-url`                                |
 
 ### Annotation Configs
 
@@ -1363,6 +1301,12 @@ ax integrations get <integration> [--type LLM|AGENT]
 # Create an OpenAI LLM integration
 ax integrations create llm openai --name "OpenAI Prod" --api-key sk-...
 
+# Create and list Azure OpenAI integrations
+ax integrations create llm azure-openai --name "Azure OpenAI" \
+  --base-url https://my-resource.openai.azure.com \
+  --api-key "$AZURE_OPENAI_API_KEY" --model-name my-deployment
+ax integrations list --type LLM --provider AZURE_OPEN_AI
+
 # Create an LLM integration with a custom endpoint
 ax integrations create llm custom --name "Custom LLM" \
   --base-url https://my-llm.example.com --model-name my-model \
@@ -1384,6 +1328,9 @@ ax integrations create agent --name "My Agent" \
 # Update an OpenAI LLM integration
 ax integrations update llm openai <integration> --name "Renamed" --api-key sk-new
 
+# Change the Azure OpenAI deployment
+ax integrations update llm azure-openai "Azure OpenAI" --model-name next-deployment
+
 # Clear all custom headers from an existing custom LLM integration
 ax integrations update llm custom <integration> --headers null
 
@@ -1404,6 +1351,7 @@ discovers models from its configured endpoint and has no
 | Provider | API provider | Subcommand | Additional requirements |
 | --- | --- | --- | --- |
 | OpenAI | `OPEN_AI` | `openai` | `--api-key` |
+| Azure OpenAI | `AZURE_OPEN_AI` | `azure-openai` | `--base-url`, model source |
 | Anthropic | `ANTHROPIC` | `anthropic` | `--api-key` |
 | Google Gemini | `GEMINI` | `gemini` | `--api-key` |
 | AWS Bedrock | `AWS_BEDROCK` | `aws-bedrock` | `--auth`, model source |
@@ -1423,7 +1371,13 @@ JSON file. For a custom endpoint, use either `--api-key` or `--auth` to
 configure authentication. On update, `--auth` replaces the entire stored
 authentication configuration.
 
-On update, use `--clear-api-key` for Custom or NVIDIA NIM and
+For Azure OpenAI, pass Azure deployment names as `--model-name` values. Listing
+Azure OpenAI integrations requires `--provider AZURE_OPEN_AI`. To switch to the
+default catalog alone, update with `--clear-model-names --enable-default-models`.
+When changing an Azure OpenAI base URL, replace or clear any stored API key and
+custom headers. Use `--clear-api-key` and `--headers null` to clear them.
+
+On update, use `--clear-api-key` for Azure OpenAI, Custom, or NVIDIA NIM and
 `--clear-base-url` to reset Anthropic or NVIDIA NIM to the provider's default
 URL. Values passed to `--api-key` and `--base-url` are sent as provided.
 

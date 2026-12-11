@@ -161,8 +161,18 @@ class TestListIntegrations:
             cursor="tok",
         )
 
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            LlmIntegrationProvider.CLOUDFLARE,
+            LlmIntegrationProvider.AZURE_OPEN_AI,
+        ],
+    )
     def test_list_provider_filter_forwarded(
-        self, mock_config: MagicMock, mock_client: MagicMock
+        self,
+        provider: LlmIntegrationProvider,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
     ) -> None:
         """Test that --provider is passed to the SDK as a provider enum."""
         mock_client.integrations.list.return_value = _make_list_response()
@@ -174,7 +184,7 @@ class TestListIntegrations:
                 "--type",
                 "LLM",
                 "--provider",
-                "CLOUDFLARE",
+                provider.value,
             ],
             mock_config,
             mock_client,
@@ -182,7 +192,7 @@ class TestListIntegrations:
 
         assert result.exit_code == 0, result.output
         _, kwargs = mock_client.integrations.list.call_args
-        assert kwargs["provider"] == LlmIntegrationProvider.CLOUDFLARE
+        assert kwargs["provider"] == provider
 
     def test_list_defaults_omit_type(
         self, mock_config: MagicMock, mock_client: MagicMock
@@ -345,6 +355,23 @@ class TestCreateLlmIntegration:
         [
             ("openai", _API_KEY_ARGS, {"api_key": "test-key"}),
             (
+                "azure-openai",
+                [
+                    "--base-url",
+                    _BASE_URL,
+                    "--headers",
+                    '{"X-Proxy-Key": "test-value"}',
+                    *_MODEL_ARGS,
+                    _FUNCTION_OPTION,
+                ],
+                {
+                    "base_url": _BASE_URL,
+                    "headers": {"X-Proxy-Key": "test-value"},
+                    "function_calling_enabled": False,
+                    **_MODEL_FIELDS,
+                },
+            ),
+            (
                 "anthropic",
                 [*_API_KEY_ARGS, "--base-url", _BASE_URL, _FUNCTION_OPTION],
                 {
@@ -444,6 +471,7 @@ class TestCreateLlmIntegration:
         ("provider", "options", "required_option"),
         [
             ("openai", [], "--api-key"),
+            ("azure-openai", _MODEL_ARGS, "--base-url"),
             ("anthropic", [], "--api-key"),
             ("gemini", [], "--api-key"),
             ("aws-bedrock", [], "--auth"),
@@ -1013,6 +1041,16 @@ class TestUpdateLlmIntegration:
         ("provider", "options", "fields"),
         [
             ("openai", [_FUNCTION_OPTION], {"function_calling_enabled": False}),
+            (
+                "azure-openai",
+                ["--clear-api-key", "--headers", "null", *_MODEL_ARGS],
+                {"api_key": None, "headers": None, **_MODEL_FIELDS},
+            ),
+            (
+                "azure-openai",
+                ["--clear-model-names", "--enable-default-models"],
+                {"model_names": [], "is_default_models_enabled": True},
+            ),
             ("anthropic", ["--clear-base-url"], {"base_url": None}),
             ("gemini", _API_KEY_ARGS, {"api_key": "test-key"}),
             (
@@ -1180,6 +1218,8 @@ class TestUpdateLlmIntegration:
     @pytest.mark.parametrize(
         ("provider", "option", "clear"),
         [
+            ("azure-openai", "--api-key", "--clear-api-key"),
+            ("azure-openai", "--model-name", "--clear-model-names"),
             ("custom", "--api-key", "--clear-api-key"),
             ("anthropic", "--base-url", "--clear-base-url"),
         ],
