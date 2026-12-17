@@ -2,21 +2,23 @@
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
-from arize import ApiException
+from arize import ApiException, Problem
 from arize.integrations.client import IntegrationsClient
 from arize.integrations.types import (
     AgentIntegration,
     CreateAwsBedrockAuth,
     IntegrationType,
     LlmIntegrationProvider,
+    TriggerIntegrationTestResponse,
     UpdateAgentRequestPresetInput,
 )
 from pydantic import ValidationError
 from typer.testing import CliRunner, Result
+from urllib3.exceptions import ProtocolError
 
 from ax.cli import app
 
@@ -295,6 +297,118 @@ class TestGetIntegration:
             mock_client,
         )
         assert result.exit_code != 0
+
+
+@pytest.mark.parametrize(
+    ("success", "error_message", "exit_code"),
+    [(True, None, 0), (False, "Provider rejected the test request", 1)],
+)
+def test_saved_llm_integration_outcome(
+    success: bool,
+    error_message: str | None,
+    exit_code: int,
+    mock_config: MagicMock,
+    mock_client: MagicMock,
+) -> None:
+    result_model = TriggerIntegrationTestResponse(
+        success=success, error_message=error_message
+    )
+    mock_client.integrations.test.return_value = result_model
+
+    result = _invoke(
+        [
+            "integrations",
+            "test",
+            "my-llm",
+            "--space",
+            "research",
+            "--model",
+            "my-model",
+            "--output",
+            "json",
+        ],
+        mock_config,
+        mock_client,
+    )
+
+    assert result.exit_code == exit_code, result.output
+    assert json.loads(result.stdout) == result_model.model_dump(
+        exclude_none=True
+    )
+    assert "Unexpected error" not in result.stderr
+    mock_client.integrations.test.assert_called_once_with(
+        integration="my-llm", space="research", model="my-model"
+    )
+
+
+@pytest.mark.parametrize("model", ["", " \t\n ", "m" * 257])
+def test_saved_llm_integration_invalid_model(
+    model: str,
+    mock_config: MagicMock,
+    mock_client: MagicMock,
+    integration_api: MagicMock,
+) -> None:
+    result = _invoke(
+        [
+            "integrations",
+            "test",
+            "missing-integration",
+            "--space",
+            "missing-space",
+            "--model",
+            model,
+        ],
+        mock_config,
+        mock_client,
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "model" in result.stderr
+    assert not result.stdout
+    integration_api.list_integrations.assert_not_called()
+    integration_api.test_integration.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (ApiException(status=404, reason="Integration not found"), "not found"),
+        (ProtocolError("Connection interrupted"), "connection interrupted"),
+        (TimeoutError("Request timed out"), "timed out"),
+        (json.JSONDecodeError("Invalid JSON", "{", 1), "decode"),
+        (
+            ValidationError.from_exception_data(
+                "TriggerIntegrationTestResponse",
+                [{"type": "missing", "loc": ("success",), "input": {}}],
+            ),
+            "success",
+        ),
+    ],
+)
+def test_saved_llm_integration_api_error(
+    mock_config: MagicMock,
+    mock_client: MagicMock,
+    error: Exception,
+    detail: str,
+) -> None:
+    mock_client.integrations.test.side_effect = error
+    result = _invoke(
+        [
+            "integrations",
+            "test",
+            _INTEGRATION_ID,
+            "--space",
+            "s",
+            "--model",
+            "m",
+        ],
+        mock_config,
+        mock_client,
+    )
+
+    assert result.exit_code == 4, result.output
+    assert not result.stdout
+    assert detail in result.stderr.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1669,3 +1783,399 @@ class TestDeleteIntegration:
             mock_client,
         )
         assert result.exit_code != 0
+
+
+class TestEvaluatorIntegrations:
+    """Exercise evaluator integration commands with the SDK request models."""
+
+    endpoint = "https://quality.example.com/score"
+    integration_id = "UmVtb3RlRW5kcG9pbnRJbnRlZ3JhdGlvbjoxMjM="
+    name = "quality"
+    schema: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {"score": {"type": "number"}},
+    }
+
+    create = ("create", "evaluator", "--name", name, "--endpoint", endpoint)
+    update = ("update", "evaluator", integration_id)
+
+    @pytest.fixture
+    def evaluator_result(self) -> MagicMock:
+        """Return the masked evaluator shape available from the API."""
+        integration = _make_integration(
+            self.integration_id, self.name, "EVALUATOR"
+        )
+        integration.model_dump.return_value = {
+            "id": self.integration_id,
+            "type": "EVALUATOR",
+            "name": self.name,
+            "config": {
+                "endpoint": self.endpoint,
+                "input_schema": self.schema,
+                "has_headers": True,
+            },
+        }
+        return integration
+
+    def test_create(
+        self,
+        tmp_path: Path,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+        evaluator_result: MagicMock,
+    ) -> None:
+        """Read a schema file, pass write-only headers, and emit JSON."""
+        schema_file = tmp_path / "schema.json"
+        schema_file.write_text(json.dumps(self.schema))
+        integration_api.create_integration.return_value.actual_instance = (
+            evaluator_result
+        )
+        result = _invoke(
+            [
+                "integrations",
+                *self.create,
+                "--input-schema",
+                str(schema_file),
+                "--description",
+                "Quality score",
+                "--headers",
+                '{"Authorization":"secret-marker"}',
+                "--scopings",
+                "[]",
+                "--output",
+                "json",
+            ],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 0, result.output
+        integration_api.create_integration.assert_called_once()
+        request = integration_api.create_integration.call_args.kwargs[
+            "create_integration_request"
+        ].to_dict()
+        assert request == {
+            "type": "EVALUATOR",
+            "name": self.name,
+            "description": "Quality score",
+            "scopings": [],
+            "config": {
+                "endpoint": self.endpoint,
+                "input_schema": self.schema,
+                "headers": {"Authorization": "secret-marker"},
+            },
+        }
+        assert (
+            json.loads(result.stdout)
+            == evaluator_result.model_dump.return_value
+        )
+        assert "secret-marker" not in result.output
+
+    @pytest.mark.parametrize(
+        ("flags", "patch_body"),
+        [
+            (["--name", "new"], {"name": "new"}),
+            (
+                [
+                    "--description",
+                    "New description",
+                    "--headers",
+                    '{"X-Key":"secret-marker"}',
+                    "--endpoint",
+                    endpoint,
+                    "--input-schema",
+                    json.dumps(schema),
+                ],
+                {
+                    "description": "New description",
+                    "config": {
+                        "headers": {"X-Key": "secret-marker"},
+                        "endpoint": endpoint,
+                        "input_schema": schema,
+                    },
+                },
+            ),
+            (
+                [
+                    "--clear-description",
+                    "--headers",
+                    "null",
+                    "--scopings",
+                    "[]",
+                ],
+                {
+                    "description": None,
+                    "config": {"headers": None},
+                    "scopings": [],
+                },
+            ),
+            (["--headers", "{}"], {"config": {"headers": {}}}),
+        ],
+    )
+    def test_update(
+        self,
+        flags: list[str],
+        patch_body: dict[str, Any],
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+        evaluator_result: MagicMock,
+    ) -> None:
+        """Send the requested patch and render the masked response."""
+        integration_api.update_integration.return_value.actual_instance = (
+            evaluator_result
+        )
+        result = _invoke(
+            [
+                "integrations",
+                *self.update,
+                *flags,
+                "--output",
+                "json",
+            ],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 0, result.output
+        integration_api.update_integration.assert_called_once()
+        kwargs = integration_api.update_integration.call_args.kwargs
+        assert kwargs["integration_id"] == self.integration_id
+        assert kwargs["update_integration_request"].to_dict() == {
+            "type": "EVALUATOR",
+            **patch_body,
+        }
+        assert (
+            json.loads(result.stdout)
+            == evaluator_result.model_dump.return_value
+        )
+        assert "secret-marker" not in result.output
+
+    @pytest.mark.parametrize(
+        ("command", "sdk_method"),
+        [
+            (["list"], "list"),
+            (["get", name], "get"),
+            (["delete", name, "--force"], "delete"),
+        ],
+    )
+    def test_select_evaluator_type(
+        self,
+        command: list[str],
+        sdk_method: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+    ) -> None:
+        """Accept the explicit evaluator type on each shared command."""
+        result = _invoke(
+            ["integrations", *command, "--type", "EVALUATOR", "--space", "qa"],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 0, result.output
+        method = getattr(mock_client.integrations, sdk_method)
+        method.assert_called_once()
+        assert (
+            method.call_args.kwargs["integration_type"]
+            == IntegrationType.EVALUATOR
+        )
+        assert method.call_args.kwargs["space"] == "qa"
+
+    @pytest.mark.parametrize(
+        ("command", "detail"),
+        [
+            ([*update], "at least one field"),
+            (
+                [
+                    *update,
+                    "--description",
+                    "",
+                    "--clear-description",
+                ],
+                "--clear-description",
+            ),
+            (
+                [
+                    *create,
+                    "--input-schema",
+                    "[]",
+                ],
+                "JSON object",
+            ),
+            (
+                [
+                    *update,
+                    "--headers",
+                    '"Authorization":"secret-marker"',
+                ],
+                "JSON object",
+            ),
+            (
+                [
+                    *create,
+                    "--input-schema",
+                    "{}",
+                    "--headers",
+                    '{"Authorization":["secret-marker"]}',
+                ],
+                "headers",
+            ),
+            (
+                [
+                    *update,
+                    "--headers",
+                    '{"Authorization":["secret-marker"]}',
+                ],
+                "headers",
+            ),
+        ],
+    )
+    def test_invalid_input(
+        self,
+        command: list[str],
+        detail: str,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+    ) -> None:
+        """Reject invalid input before transport and protect header values."""
+        result = _invoke(["integrations", *command], mock_config, mock_client)
+        assert result.exit_code == 2, result.output
+        assert detail in result.output
+        assert "secret-marker" not in result.output
+        assert integration_api.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            [
+                *create,
+                "--input-schema",
+                "{}",
+            ],
+            [*update, "--description", "new"],
+        ],
+    )
+    def test_invalid_output_skips_mutation(
+        self,
+        command: list[str],
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+    ) -> None:
+        """Report an invalid destination before issuing a write."""
+        result = _invoke(
+            ["integrations", *command, "--output", "invalid"],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 5
+        assert "Invalid output option" in result.output
+        assert integration_api.mock_calls == []
+
+    def test_update_resolves_evaluator_name(
+        self,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+        evaluator_result: MagicMock,
+    ) -> None:
+        integration_api.list_integrations.side_effect = None
+        integration_api.list_integrations.return_value.integrations = [
+            MagicMock(actual_instance=evaluator_result)
+        ]
+        integration_api.update_integration.return_value.actual_instance = (
+            evaluator_result
+        )
+        result = _invoke(
+            [
+                "integrations",
+                "update",
+                "evaluator",
+                self.name,
+                "--space",
+                "qa",
+                "--name",
+                "new",
+            ],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 0, result.output
+        lookup = integration_api.list_integrations.call_args.kwargs
+        assert (lookup["type"], lookup["name"], lookup["space_name"]) == (
+            IntegrationType.EVALUATOR,
+            self.name,
+            "qa",
+        )
+        assert (
+            integration_api.update_integration.call_args.kwargs[
+                "integration_id"
+            ]
+            == self.integration_id
+        )
+
+    @pytest.mark.parametrize(
+        ("error", "detail"),
+        [
+            (ProtocolError("Connection interrupted"), "connection interrupted"),
+            (TimeoutError("Request timed out"), "timed out"),
+            (json.JSONDecodeError("Invalid JSON", "{", 1), "decode"),
+            (
+                ValidationError.from_exception_data(
+                    "EvaluatorIntegration",
+                    [{"type": "missing", "loc": ("id",), "input": {}}],
+                ),
+                "id",
+            ),
+        ],
+    )
+    def test_evaluator_response_and_transport_errors(
+        self,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+        error: Exception,
+        detail: str,
+    ) -> None:
+        integration_api.update_integration.side_effect = error
+        result = _invoke(
+            ["integrations", *self.update, "--description", "new"],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 4, result.output
+        assert detail in result.stderr.lower()
+        assert not result.stdout
+
+    def test_feature_gate_error(
+        self,
+        mock_config: MagicMock,
+        mock_client: MagicMock,
+        integration_api: MagicMock,
+    ) -> None:
+        """Preserve the API's forbidden response."""
+        integration_api.create_integration.side_effect = ApiException(
+            status=403,
+            reason="Forbidden",
+            data=Problem(
+                status=403,
+                title="Forbidden",
+                detail="Remote evaluators are disabled.",
+            ),
+        )
+        result = _invoke(
+            [
+                "integrations",
+                *self.create,
+                "--input-schema",
+                "{}",
+                "--headers",
+                '{"Authorization":"secret-marker"}',
+            ],
+            mock_config,
+            mock_client,
+        )
+        assert result.exit_code == 4, result.output
+        assert "403" in result.output
+        assert "Remote evaluators are disabled." in result.output
+        assert "secret-marker" not in result.output

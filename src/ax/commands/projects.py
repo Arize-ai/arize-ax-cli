@@ -3,6 +3,7 @@
 from typing import Annotated
 
 import typer
+from arize.projects.types import ProjectType
 
 from ax.core.client_factory import make_client
 from ax.core.decorators import handle_errors
@@ -46,6 +47,10 @@ def list_projects(
             "-s",
             help="Space name or ID",
         ),
+    ] = None,
+    project_type: Annotated[
+        ProjectType | None,
+        typer.Option("--project-type", help="Filter projects by type"),
     ] = None,
     limit: Annotated[
         int,
@@ -96,6 +101,7 @@ def list_projects(
                 space=space,
                 limit=limit,
                 cursor=cursor,
+                project_type=project_type,
             )
     except Exception as e:
         raise APIError(f"Failed to list projects: {e}") from e

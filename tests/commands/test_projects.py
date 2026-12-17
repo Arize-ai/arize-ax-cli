@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from arize.projects.types import ProjectType
 from typer.testing import CliRunner
 
 from ax.commands.projects import app
@@ -39,6 +40,7 @@ class TestListProjects:
             space=None,
             limit=15,
             cursor=None,
+            project_type=None,
         )
 
     def test_list_with_space(
@@ -59,6 +61,7 @@ class TestListProjects:
             space="space-abc",
             limit=15,
             cursor=None,
+            project_type=None,
         )
 
     def test_list_name_filter_forwarded(
@@ -79,6 +82,7 @@ class TestListProjects:
             space=None,
             limit=15,
             cursor=None,
+            project_type=None,
         )
 
     def test_list_api_error_exits_nonzero(
@@ -379,3 +383,29 @@ class TestUpdateProject:
         result = cli_runner.invoke(app, ["update", "p-1", "--name", ""])
         assert result.exit_code != 0
         mock_client.projects.update.assert_not_called()
+
+
+@pytest.mark.parametrize("project_type", list(ProjectType))
+def test_project_type_filter(
+    cli_runner: CliRunner,
+    mock_client: MagicMock,
+    patch_config_and_client: tuple[MagicMock, MagicMock],
+    project_type: ProjectType,
+) -> None:
+    mock_client.projects.list.return_value = MagicMock(
+        model_dump=MagicMock(return_value={"projects": []})
+    )
+    result = cli_runner.invoke(
+        app, ["list", "--project-type", project_type.value]
+    )
+    assert result.exit_code == 0
+    assert (
+        mock_client.projects.list.call_args.kwargs["project_type"]
+        == project_type
+    )
+
+
+def test_invalid_project_type(cli_runner, mock_client, patch_config_and_client):
+    result = cli_runner.invoke(app, ["list", "--project-type", "unknown"])
+    assert result.exit_code == 2
+    mock_client.projects.list.assert_not_called()

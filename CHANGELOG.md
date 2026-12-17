@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.45.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.44.0...arize-ax-cli/v0.45.0) (2026-12-16)
+
+
+### 🎁 New Features
+
+* **projects:** `ax projects list` accepts `--project-type APPLICATION|HARNESS|EXPERIMENT` to filter projects by type. Omitting the option includes all types. ([#99588](https://github.com/Arize-ai/arize/issues/99588)) ([5e0dcfd](https://github.com/Arize-ai/arize/commit/5e0dcfd8ef4e807ea7cdf55a2e043f80e59eb794))
+* **integrations:** add `ax integrations create evaluator` and `ax integrations update evaluator` to manage remote evaluator integrations. Use `--type EVALUATOR` with list, get, and delete commands; the default list continues to include LLM and agent integrations. ([#98840](https://github.com/Arize-ai/arize/issues/98840)) ([8813303](https://github.com/Arize-ai/arize/commit/8813303f38a07b5c30c16c7be741d70a121a839a))
+* **integrations:** add `ax integrations test <integration> --space <space> --model <model>` to test a saved LLM integration. Integration and space accept names or IDs. The command prints the test result and exits with code 0 on success or 1 if the provider test fails. ([#98831](https://github.com/Arize-ai/arize/issues/98831)) ([b96f51a](https://github.com/Arize-ai/arize/commit/b96f51a928f3c0c2bc879bc56f3129fa24d0c11c))
+
+
 ## [0.44.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.43.0...arize-ax-cli/v0.44.0) (2026-12-11)
 
 

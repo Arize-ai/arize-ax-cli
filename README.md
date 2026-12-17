@@ -1284,7 +1284,10 @@ standalone experiment that has none. One of the two is required.
 ### Integrations
 
 `LLM` integrations configure a model provider. `AGENT` integrations connect
-your own agent exposed at an HTTPS endpoint.
+your own agent exposed at an HTTPS endpoint. `EVALUATOR` integrations connect
+a remote scoring endpoint and require remote evaluators to be enabled for
+your account. Use `--type EVALUATOR` to include them in a list. Reads show
+whether headers are configured. Header values are write-only.
 
 Choose a provider with `ax integrations create llm <provider>` or
 `ax integrations update llm <provider> <integration>`. Run either command
@@ -1293,10 +1296,13 @@ fields you pass.
 
 ```bash
 # List integrations, with optional type and provider filters
-ax integrations list [--type LLM|AGENT] [--provider <provider>] [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
+ax integrations list [--type LLM|AGENT|EVALUATOR] [--provider <provider>] [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
 
 # Get an integration by ID or by name with its type
-ax integrations get <integration> [--type LLM|AGENT]
+ax integrations get <integration> [--type LLM|AGENT|EVALUATOR]
+
+# Test a saved LLM integration. A provider failure prints the outcome and exits 1.
+ax integrations test "OpenAI Prod" --space production --model gpt-4o --output json
 
 # Create an OpenAI LLM integration
 ax integrations create llm openai --name "OpenAI Prod" --api-key sk-...
@@ -1337,8 +1343,13 @@ ax integrations update llm custom <integration> --headers null
 # Update an agent integration
 ax integrations update agent <integration> --endpoint https://agent.example.com/v2/run
 
+# Create, list, and update a remote evaluator integration
+ax integrations create evaluator --name scoring --endpoint https://eval.example.com/score --input-schema schema.json
+ax integrations list --type EVALUATOR
+ax integrations update evaluator scoring --headers null
+
 # Delete an integration
-ax integrations delete <integration> [--type LLM|AGENT] [--force]
+ax integrations delete <integration> [--type LLM|AGENT|EVALUATOR] [--force]
 ```
 
 **Required options for LLM creation**
@@ -1417,7 +1428,7 @@ Organize your projects:
 
 ```bash
 # List projects
-ax projects list [--name <substring>] [--space <space>] [--limit 15] [--cursor <cursor>]
+ax projects list [--name <substring>] [--space <space>] [--project-type APPLICATION|HARNESS|EXPERIMENT] [--limit 15] [--cursor <cursor>]
 
 # Get project metadata
 ax projects get <project>

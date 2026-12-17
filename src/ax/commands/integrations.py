@@ -1,4 +1,4 @@
-"""Integration management commands (LLM and agent)."""
+"""Integration management commands."""
 
 import json
 from collections.abc import Callable
@@ -11,7 +11,7 @@ from typing import (
 )
 
 import typer
-from arize import ApiException, Problem
+from arize import AmbiguousNameError, ApiException, NotFoundError, Problem
 from arize.integrations.types import (
     AgentIntegration,
     CreateAgentRequestPresetInput,
@@ -24,8 +24,10 @@ from arize.integrations.types import (
     LlmIntegrationProvider,
     UpdateAgentRequestPresetInput,
 )
+from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 from typer.core import TyperGroup, TyperOption
+from urllib3.exceptions import HTTPError
 
 from ax.core.client_factory import make_client
 from ax.core.decorators import handle_errors
@@ -49,7 +51,7 @@ from ax.utils.json_source import load_json
 # Create integrations subcommand app
 app = typer.Typer(
     name="integrations",
-    help="Manage integrations (LLM and agent)",
+    help="Manage LLM, agent, and evaluator integrations",
     no_args_is_help=True,
     context_settings={"help_option_names": ["--help", "-h"]},
 )
@@ -341,7 +343,7 @@ def list_integrations(
         typer.Option(
             "--type",
             "-t",
-            help="Filter by integration type: LLM or AGENT",
+            help="Filter by integration type: LLM, AGENT, or EVALUATOR",
         ),
     ] = None,
     provider: Annotated[
@@ -386,8 +388,8 @@ def list_integrations(
 ) -> None:
     """List integrations.
 
-    When --type is omitted, integrations of every type are returned in one
-    merged list; each item carries its type.
+    The default list includes LLM and AGENT integrations. Pass
+    --type EVALUATOR to list remote evaluator integrations.
     """
     setup_logging(verbose)
     client, config = make_client()
@@ -426,7 +428,7 @@ def get_integration(
             "--type",
             "-t",
             help=(
-                "Integration type (LLM or AGENT). Required when using a "
+                "Integration type (LLM, AGENT, or EVALUATOR). Required when using a "
                 "name instead of an ID — names are only unique per type"
             ),
         ),
@@ -458,6 +460,50 @@ def get_integration(
             format_type=output_format,
             output_file=output_file,
         )
+
+
+@app.command("test")
+@handle_errors
+def test_integration(
+    name_or_id: NameOrIdArg,
+    space: Annotated[
+        str, typer.Option("--space", "-s", help="Space name or ID")
+    ],
+    model: Annotated[str, typer.Option("--model", help="Model to test")],
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Test a saved LLM integration. Exit 1 if the provider test fails."""
+    setup_logging(verbose)
+    client, config = make_client()
+    output_format, output_file = parse_output_option(
+        output or config.output.format
+    )
+    try:
+        with spinner("Testing integration"):
+            result = client.integrations.test(
+                integration=name_or_id, space=space, model=model
+            )
+    except IntegrationValidationError as exc:
+        raise UsageError(str(exc)) from None
+    except PydanticValidationError as exc:
+        raise APIResponseError(format_validation_error(exc)) from None
+    except ValueError:
+        raise APIResponseError(
+            "Could not decode the integration response."
+        ) from None
+    except (
+        ApiException,
+        NotFoundError,
+        AmbiguousNameError,
+        HTTPError,
+        OSError,
+    ) as exc:
+        raise APIError(str(exc)) from exc
+
+    output_data(result, format_type=output_format, output_file=output_file)
+    if not result.success:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------
@@ -1101,6 +1147,69 @@ def create_agent_integration(
             format_type=output_format,
             output_file=output_file,
         )
+
+
+def _submit_evaluator(
+    submit: Callable[[], BaseModel], *, progress: str, output: str
+) -> None:
+    """Validate the output option before sending the evaluator request."""
+    output_format, output_file = parse_output_option(output)
+    try:
+        with spinner(progress):
+            integration = submit()
+    except IntegrationValidationError as exc:
+        raise UsageError(str(exc)) from None
+    except PydanticValidationError as exc:
+        raise APIResponseError(format_validation_error(exc)) from None
+    except ValueError:
+        raise APIResponseError(
+            "Could not decode the integration response."
+        ) from None
+    except (
+        ApiException,
+        NotFoundError,
+        AmbiguousNameError,
+        HTTPError,
+        OSError,
+    ) as exc:
+        raise APIError(str(exc)) from exc
+    output_data(integration, format_type=output_format, output_file=output_file)
+
+
+@create_app.command("evaluator")
+@handle_errors
+def create_evaluator_integration(
+    name: CreateNameOpt,
+    endpoint: Annotated[
+        str, typer.Option("--endpoint", help="Evaluator HTTPS endpoint")
+    ],
+    input_schema: Annotated[
+        str, typer.Option("--input-schema", help="JSON Schema object or file")
+    ],
+    description: Annotated[str | None, typer.Option("--description")] = None,
+    headers: HeadersOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Create a remote evaluator integration."""
+    schema = _parse_json_object(input_schema, "--input-schema")
+    parsed_headers = _parse_headers(headers)
+    parsed_scopings = _parse_scopings(scopings)
+    setup_logging(verbose)
+    client, config = make_client()
+    _submit_evaluator(
+        lambda: client.integrations.create_evaluator(
+            name=name,
+            endpoint=endpoint,
+            input_schema=schema,
+            description=description,
+            headers=parsed_headers,
+            scopings=parsed_scopings,
+        ),
+        progress="Creating evaluator integration",
+        output=output or config.output.format,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1772,6 +1881,65 @@ def update_agent_integration(
         _emit_updated(integration, output, config.output.format)
 
 
+@update_app.command("evaluator")
+@handle_errors
+def update_evaluator_integration(
+    name_or_id: NameOrIdArg,
+    space: SpaceOpt = None,
+    new_name: NewNameOpt = None,
+    description: Annotated[str | None, typer.Option("--description")] = None,
+    clear_description: Annotated[
+        bool,
+        typer.Option(
+            "--clear-description", help="Remove the saved description"
+        ),
+    ] = False,
+    endpoint: Annotated[
+        str | None,
+        typer.Option("--endpoint", help="New evaluator HTTPS endpoint"),
+    ] = None,
+    input_schema: Annotated[
+        str | None,
+        typer.Option(
+            "--input-schema", help="Replacement JSON Schema object or file"
+        ),
+    ] = None,
+    headers: ClearableHeadersOpt = None,
+    scopings: ScopingsOpt = None,
+    output: OutputOpt = "",
+    verbose: VerboseOpt = False,
+) -> None:
+    """Update the supplied fields of a remote evaluator integration."""
+    if clear_description and description is not None:
+        raise UsageError("Choose either --description or --clear-description.")
+    fields: dict[str, Any] = {}
+    if new_name is not None:
+        fields["name"] = new_name
+    if clear_description or description is not None:
+        fields["description"] = description
+    if endpoint is not None:
+        fields["endpoint"] = endpoint
+    if input_schema is not None:
+        fields["input_schema"] = _parse_json_object(
+            input_schema, "--input-schema"
+        )
+    if headers is not None:
+        fields["headers"] = _parse_headers(headers)
+    if scopings is not None:
+        fields["scopings"] = _parse_scopings(scopings)
+    if not fields:
+        raise UsageError("Provide at least one field to update.")
+    setup_logging(verbose)
+    client, config = make_client()
+    _submit_evaluator(
+        lambda: client.integrations.update_evaluator(
+            integration=name_or_id, space=space, **fields
+        ),
+        progress="Updating evaluator integration",
+        output=output or config.output.format,
+    )
+
+
 # ---------------------------------------------------------------------------
 # ax integrations delete
 # ---------------------------------------------------------------------------
@@ -1787,7 +1955,7 @@ def delete_integration(
             "--type",
             "-t",
             help=(
-                "Integration type (LLM or AGENT). Required when using a "
+                "Integration type (LLM, AGENT, or EVALUATOR). Required when using a "
                 "name instead of an ID — names are only unique per type"
             ),
         ),
