@@ -28,6 +28,25 @@ class TestSpaceCommands:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_update_sends_only_the_supplied_field(
+    cli_runner: CliRunner,
+    mock_client: MagicMock,
+    patch_config_and_client: tuple[MagicMock, MagicMock],
+    field: str,
+) -> None:
+    mock_client.spaces.update.return_value = {"name": "space"}
+    result = cli_runner.invoke(
+        app, ["update", "space-123", f"--{field}", "new"]
+    )
+    assert result.exit_code == 0, result.output
+    assert mock_client.spaces.update.call_args.kwargs == {
+        "space": "space-123",
+        field: "new",
+    }
+
+
+@pytest.mark.unit
 class TestDeleteSpace:
     """Tests for the 'ax spaces delete' command.
 

@@ -13,17 +13,17 @@ pytestmark = pytest.mark.integration
 
 
 class TestSpansDelete:
-    """ax spans delete — smoke tests."""
+    """ax spans delete-by-ids — smoke tests."""
 
     @pytest.mark.integration
     def test_delete_missing_span_id_exits_nonzero(
         self, first_project: dict[str, Any], test_space_id: str
     ) -> None:
-        """``ax spans delete`` without --span-id should exit non-zero."""
+        """``ax spans delete-by-ids`` without --span-id should exit non-zero."""
         project_id = first_project["id"]
         result = ax(
             "spans",
-            "delete",
+            "delete-by-ids",
             project_id,
             "--space",
             test_space_id,
@@ -40,7 +40,7 @@ class TestSpansDelete:
         fake_span_id = uuid.uuid4().hex
         result = ax(
             "spans",
-            "delete",
+            "delete-by-ids",
             project_id,
             "--space",
             test_space_id,
@@ -48,4 +48,6 @@ class TestSpansDelete:
             fake_span_id,
             "--force",
         )
-        assert result.returncode == 0, f"spans delete failed:\n{result.stderr}"
+        assert result.returncode == 0, (
+            f"spans delete-by-ids failed:\n{result.stderr}"
+        )

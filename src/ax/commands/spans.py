@@ -10,11 +10,10 @@ import typer
 
 from ax.core.client_factory import make_client
 from ax.core.decorators import handle_errors
-from ax.core.exceptions import APIError, AxError
+from ax.core.exceptions import APIError, AxError, UsageError
 from ax.utils.annotations import parse_annotations
 from ax.utils.console import (
     confirm,
-    error,
     info,
     setup_logging,
     spinner,
@@ -392,9 +391,9 @@ def annotate_spans(
         raise APIError(f"Failed to annotate spans: {e}") from e
 
 
-@app.command("delete")
+@app.command("delete-by-ids")
 @handle_errors
-def delete_spans(
+def delete_spans_by_ids(
     project: Annotated[
         str,
         typer.Argument(help="Project name or ID"),
@@ -404,7 +403,7 @@ def delete_spans(
         typer.Option(
             "--span-id",
             help=(
-                "Span ID to delete"
+                "Span ID to delete "
                 "(--span-id id1,id2,id3); the flag can also be repeated "
                 "(--span-id id1 --span-id id2)."
             ),
@@ -437,31 +436,25 @@ def delete_spans(
 ) -> None:
     """Permanently delete spans by ID.
 
-    This operation is irreversible. Spans not found within the supported
-    lookback window are silently ignored.
+    This cannot be undone. Spans older than 30 days are queued and deleted by
+    a daily background run; retrying them does not help.
     """
     setup_logging(verbose)
 
     flat_ids = [
         sid.strip() for s in span_ids for sid in s.split(",") if sid.strip()
     ]
-
     if not flat_ids:
-        error("--span-id is required; specify at least one span ID")
-        raise typer.Exit(code=1)
+        raise UsageError("Specify at least one --span-id")
 
     client, _ = make_client()
-
-    if not force:
-        warning(f"This will permanently delete {len(flat_ids)} span(s)")
-
-        if not confirm("Are you sure?", default=False):
-            info("Spans not deleted")
-            raise typer.Exit()
+    _confirm_delete(
+        force, f"This will permanently delete {len(flat_ids)} span(s)"
+    )
 
     try:
         with spinner("Deleting spans"):
-            result = client.spans.delete(
+            result = client.spans.delete_by_ids(
                 project=project,
                 span_ids=flat_ids,
                 space=space,
@@ -471,13 +464,135 @@ def delete_spans(
     except Exception as e:
         raise APIError(f"Failed to delete spans: {e}") from e
 
-    if result is None:
-        # HTTP 204 — all spans deleted
-        success(f"Deleted {len(flat_ids)} span(s) successfully")
-    else:
-        # HTTP 200 — partial deletion
-        deleted = getattr(result, "deleted_span_ids", []) or []
-        warning(
-            f"Partial deletion: {len(deleted)} of {len(flat_ids)} "
-            "span(s) deleted. Retry for the remainder."
+    deleted = result.deleted_span_ids or []
+    queued = result.queued_for_deletion_span_ids or []
+    not_deleted = result.not_deleted_span_ids or []
+    success(f"Deleted {len(deleted)} of {len(flat_ids)} span(s)")
+    if queued:
+        info(
+            f"Queued {len(queued)} span(s) older than 30 days; a daily "
+            "background run deletes them, so there is no need to retry"
         )
+    if not result.completed:
+        warning(
+            f"Delete incomplete: {len(not_deleted)} span(s) were not "
+            "confirmed deleted (some may already be deleted). Retry, or "
+            "pass fewer span IDs."
+        )
+    elif not_deleted:
+        info(f"{len(not_deleted)} span(s) were not found")
+
+
+@app.command("delete-by-time-range")
+@handle_errors
+def delete_spans_by_time_range(
+    project: Annotated[
+        str,
+        typer.Argument(help="Project name or ID"),
+    ],
+    start_time: Annotated[
+        str,
+        typer.Option(
+            "--start-time",
+            help="First UTC day to delete (inclusive), e.g. 2026-01-01.",
+        ),
+    ],
+    end_time: Annotated[
+        str,
+        typer.Option(
+            "--end-time",
+            help=(
+                "UTC day after the last day to delete (exclusive), "
+                "e.g. 2026-01-08."
+            ),
+        ),
+    ],
+    space: Annotated[
+        str | None,
+        typer.Option(
+            "--space",
+            "-s",
+            help="Space name or ID (required when project is a name)",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="Skip confirmation prompt",
+        ),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "--verbose",
+            "-v",
+            help="Enable verbose logs",
+        ),
+    ] = False,
+) -> None:
+    """Permanently delete every span in whole UTC days.
+
+    This cannot be undone. Every span Arize received from --start-time up to
+    --end-time is deleted. Both must be midnight UTC, and the range cannot
+    include the last 7 days.
+    """
+    setup_logging(verbose)
+
+    start, end = _parse_delete_days(start_time, end_time)
+
+    client, _ = make_client()
+    _confirm_delete(
+        force,
+        "This will permanently delete every span received from "
+        f"{start.isoformat()} up to {end.isoformat()}",
+    )
+
+    try:
+        with spinner("Deleting spans"):
+            result = client.spans.delete_by_time_range(
+                project=project,
+                start_time=start,
+                end_time=end,
+                space=space,
+            )
+    except AxError:
+        raise
+    except Exception as e:
+        raise APIError(f"Failed to delete spans: {e}") from e
+
+    if not result.deleted_intervals:
+        raise APIError("The server did not report a deleted range")
+    for interval in result.deleted_intervals:
+        success(
+            "Deleted spans received from "
+            f"{_isoformat(interval.start_time)} up to "
+            f"{_isoformat(interval.end_time)}"
+        )
+
+
+def _confirm_delete(force: bool, message: str) -> None:
+    if force:
+        return
+    warning(message)
+    if not confirm("Are you sure?", default=False):
+        info("Spans not deleted")
+        raise typer.Exit()
+
+
+def _parse_delete_days(
+    start_time: str, end_time: str
+) -> tuple[datetime, datetime]:
+    start = parse_optional_iso8601(start_time).astimezone(timezone.utc)
+    end = parse_optional_iso8601(end_time).astimezone(timezone.utc)
+    for flag, value in (("--start-time", start), ("--end-time", end)):
+        if value != value.replace(hour=0, minute=0, second=0, microsecond=0):
+            raise UsageError(f"{flag} must be exactly 00:00 UTC")
+    if start >= end:
+        raise UsageError("--start-time must be before --end-time")
+    return start, end
+
+
+def _isoformat(value: datetime | None) -> str:
+    return value.isoformat() if value is not None else "unknown"

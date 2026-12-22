@@ -1824,16 +1824,19 @@ ax spans export <project-id> --start-time 2024-01-01T00:00:00Z --end-time 2024-0
 
 ```bash
 # Delete one or more spans by ID (prompts for confirmation)
-ax spans delete <project-id> --span-id <span-id> [--span-id <span-id> ...] [--space <space>]
+ax spans delete-by-ids <project-id> --span-id <span-id> [--span-id <span-id> ...] [--space <space>]
 
 # Delete without confirmation
-ax spans delete <project-id> --span-id <span-id> --force
+ax spans delete-by-ids <project-id> --span-id <span-id> --force
 
 # Comma-separated IDs are also accepted
-ax spans delete <project-id> --span-id id1,id2,id3 --force
+ax spans delete-by-ids <project-id> --span-id id1,id2,id3 --force
+
+# Delete every span received January 1 through January 7 (UTC)
+ax spans delete-by-time-range <project-id> --start-time 2026-01-01 --end-time 2026-01-08
 ```
 
-> **Note:** `ax spans delete` is irreversible. Spans not found within the supported lookback window are silently ignored (exit code 0). Partial failures are reported but do not change the exit code.
+> **Note:** `ax spans delete-by-ids` and `ax spans delete-by-time-range` cannot be undone. With `delete-by-ids`, spans older than 30 days are queued and deleted by a daily background run, so there is no need to retry them; IDs that weren't found are reported. Retry only when the command reports the delete as incomplete; an incomplete delete still exits 0. Invalid flags exit 2 before the prompt, and `delete-by-time-range` exits 4 if the server reports no deleted range. With `delete-by-time-range`, `--start-time` (inclusive) and `--end-time` (exclusive) must be midnight UTC; a date such as `2026-01-01` means midnight UTC. Days are counted by when Arize received each span, and the range cannot include the last 7 days.
 
 ### Tasks
 

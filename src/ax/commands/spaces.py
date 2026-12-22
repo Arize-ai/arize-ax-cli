@@ -1,6 +1,6 @@
 """Space management commands."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -267,11 +267,12 @@ def update_space(
         with spinner(
             "Updating space", success_msg="Space updated successfully"
         ):
-            space = client.spaces.update(
-                space=name_or_id,
-                name=name,
-                description=description,
-            )
+            updates: dict[str, Any] = {}
+            if name is not None:
+                updates["name"] = name
+            if description is not None:
+                updates["description"] = description
+            space = client.spaces.update(space=name_or_id, **updates)
     except Exception as e:
         raise APIError(f"Failed to update space: {e}") from e
     else:

@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.46.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.45.0...arize-ax-cli/v0.46.0) (2026-12-22)
+
+
+### 🎁 New Features
+
+* **sdk:** split span deletes into delete-by-IDs and delete-by-time-range calls ([#99131](https://github.com/Arize-ai/arize/issues/99131)) ([f49fa9d](https://github.com/Arize-ai/arize/commit/f49fa9d45483ce398b9f6142317d058c9103a0d1))
+
+
+### 🐛 Bug Fixes
+
+* **spaces:** [2/5] align add-user errors and PATCH contracts ([#99782](https://github.com/Arize-ai/arize/issues/99782)) ([e7394b8](https://github.com/Arize-ai/arize/commit/e7394b8e14e70d2ad0ad5c9244400c160aafb2a1))
+
 ## [0.45.0](https://github.com/Arize-ai/arize/compare/arize-ax-cli/v0.44.0...arize-ax-cli/v0.45.0) (2026-12-16)
 
 

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -734,27 +735,128 @@ class TestAnnotateSpans:
         assert "span" in result.output.lower()
 
 
+def _delete_response(
+    *,
+    completed: bool = True,
+    deleted: list[str] | None = None,
+    queued: list[str] | None = None,
+    not_deleted: list[str] | None = None,
+    intervals: list[tuple[datetime, datetime]] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        completed=completed,
+        deleted_span_ids=deleted or [],
+        queued_for_deletion_span_ids=queued,
+        not_deleted_span_ids=not_deleted or [],
+        deleted_intervals=(
+            [SimpleNamespace(start_time=s, end_time=e) for s, e in intervals]
+            if intervals is not None
+            else None
+        ),
+    )
+
+
+_JAN1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_JAN8 = datetime(2026, 1, 8, tzinfo=timezone.utc)
+
+
 @pytest.mark.unit
 class TestDeleteSpans:
-    """Tests for 'ax spans delete' command."""
+    """Tests for 'ax spans delete-by-ids' and 'ax spans delete-by-time-range'."""
 
-    def test_delete_command_registered(self) -> None:
-        """Test that 'delete' subcommand is registered."""
+    def test_delete_commands_registered(self) -> None:
+        """Both delete subcommands are registered and 'delete' is gone."""
         names = [cmd.name for cmd in app.registered_commands]
-        assert "delete" in names
+        assert "delete-by-ids" in names
+        assert "delete-by-time-range" in names
+        assert "delete" not in names
 
-    def test_delete_requires_span_id(
+    @pytest.mark.parametrize(
+        "args,message",
+        [
+            ([], "Specify at least one --span-id"),
+            (["--span-id", ""], "Specify at least one --span-id"),
+            (
+                ["--span-id", "sp_1", "--start-time", "2026-01-01"],
+                "No such option",
+            ),
+        ],
+    )
+    def test_delete_by_ids_rejects_bad_target(
         self,
         cli_runner: CliRunner,
         mock_client: MagicMock,
         patch_config_and_client: tuple[MagicMock, MagicMock],
+        args: list[str],
+        message: str,
     ) -> None:
-        """Omitting --span-id exits with code 1."""
+        """Missing span IDs and day flags fail before any prompt or request."""
+        result = cli_runner.invoke(app, ["delete-by-ids", "my-project", *args])
+        assert result.exit_code == 2
+        assert message in result.output
+        assert "Are you sure" not in result.output
+        mock_client.spans.delete_by_ids.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "args,message",
+        [
+            (["--start-time", "2026-01-01"], "Missing option"),
+            (["--end-time", "2026-01-08"], "Missing option"),
+            (
+                [
+                    "--span-id",
+                    "sp_1",
+                    "--start-time",
+                    "2026-01-01",
+                    "--end-time",
+                    "2026-01-08",
+                ],
+                "No such option",
+            ),
+            (
+                [
+                    "--start-time",
+                    "2026-01-01T05:00",
+                    "--end-time",
+                    "2026-01-08",
+                ],
+                "--start-time must be exactly 00:00 UTC",
+            ),
+            (
+                [
+                    "--start-time",
+                    "2026-01-01",
+                    "--end-time",
+                    "2026-01-08T00:00:00+08:00",
+                ],
+                "--end-time must be exactly 00:00 UTC",
+            ),
+            (
+                ["--start-time", "2026-01-08", "--end-time", "2026-01-01"],
+                "--start-time must be before --end-time",
+            ),
+            (
+                ["--start-time", "2026-01-01", "--end-time", "2026-01-01"],
+                "--start-time must be before --end-time",
+            ),
+        ],
+    )
+    def test_delete_by_time_range_rejects_bad_range(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+        args: list[str],
+        message: str,
+    ) -> None:
+        """Missing or invalid day flags fail before any prompt or request."""
         result = cli_runner.invoke(
-            app,
-            ["delete", "my-project", "--force"],
+            app, ["delete-by-time-range", "my-project", *args]
         )
-        assert result.exit_code == 1
+        assert result.exit_code == 2
+        assert message in " ".join(result.output.split())
+        assert "Are you sure" not in result.output
+        mock_client.spans.delete_by_time_range.assert_not_called()
 
     def test_delete_with_force_skips_confirmation(
         self,
@@ -763,14 +865,18 @@ class TestDeleteSpans:
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
         """--force skips the confirmation prompt."""
-        mock_client.spans.delete.return_value = None  # HTTP 204
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            deleted=["sp_1"]
+        )
 
         result = cli_runner.invoke(
             app,
-            ["delete", "my-project", "--span-id", "sp_1", "--force"],
+            ["delete-by-ids", "my-project", "--span-id", "sp_1", "--force"],
         )
         assert result.exit_code == 0, result.output
-        mock_client.spans.delete.assert_called_once_with(
+        assert "Deleted 1 of 1 span(s)" in result.output
+        assert "incomplete" not in result.output.lower()
+        mock_client.spans.delete_by_ids.assert_called_once_with(
             project="my-project",
             span_ids=["sp_1"],
             space=None,
@@ -783,12 +889,14 @@ class TestDeleteSpans:
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
         """Multiple --span-id flags are collected into a list."""
-        mock_client.spans.delete.return_value = None
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            deleted=["sp_1", "sp_2"]
+        )
 
         result = cli_runner.invoke(
             app,
             [
-                "delete",
+                "delete-by-ids",
                 "my-project",
                 "--span-id",
                 "sp_1",
@@ -798,7 +906,7 @@ class TestDeleteSpans:
             ],
         )
         assert result.exit_code == 0, result.output
-        mock_client.spans.delete.assert_called_once_with(
+        mock_client.spans.delete_by_ids.assert_called_once_with(
             project="my-project",
             span_ids=["sp_1", "sp_2"],
             space=None,
@@ -811,15 +919,17 @@ class TestDeleteSpans:
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
         """Answering 'y' at confirmation prompt proceeds with deletion."""
-        mock_client.spans.delete.return_value = None
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            deleted=["sp_1"]
+        )
 
         result = cli_runner.invoke(
             app,
-            ["delete", "my-project", "--span-id", "sp_1"],
+            ["delete-by-ids", "my-project", "--span-id", "sp_1"],
             input="y\n",
         )
         assert result.exit_code == 0, result.output
-        mock_client.spans.delete.assert_called_once()
+        mock_client.spans.delete_by_ids.assert_called_once()
 
     def test_delete_with_confirmation_no(
         self,
@@ -830,27 +940,54 @@ class TestDeleteSpans:
         """Answering 'n' at confirmation prompt exits without deleting."""
         result = cli_runner.invoke(
             app,
-            ["delete", "my-project", "--span-id", "sp_1"],
+            ["delete-by-ids", "my-project", "--span-id", "sp_1"],
             input="n\n",
         )
         assert result.exit_code == 0
-        mock_client.spans.delete.assert_not_called()
+        mock_client.spans.delete_by_ids.assert_not_called()
 
-    def test_delete_partial_response_shows_warning(
+    def test_delete_reports_queued_and_not_found(
         self,
         cli_runner: CliRunner,
         mock_client: MagicMock,
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
-        """HTTP 200 partial response surfaces a warning."""
-        partial = MagicMock()
-        partial.deleted_span_ids = ["sp_1"]
-        mock_client.spans.delete.return_value = partial
+        """Queued and not-found IDs are reported without asking for a retry."""
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            deleted=["sp_1"], queued=["sp_old"], not_deleted=["sp_x"]
+        )
 
         result = cli_runner.invoke(
             app,
             [
-                "delete",
+                "delete-by-ids",
+                "my-project",
+                "--span-id",
+                "sp_1,sp_old,sp_x",
+                "--force",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Deleted 1 of 3 span(s)" in result.output
+        assert "Queued 1 span(s)" in result.output
+        assert "1 span(s) were not found" in result.output
+        assert "Delete incomplete" not in result.output
+
+    def test_delete_incomplete_shows_retry_warning(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """completed=False tells the user to retry."""
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            completed=False, deleted=["sp_1"], not_deleted=["sp_2"]
+        )
+
+        result = cli_runner.invoke(
+            app,
+            [
+                "delete-by-ids",
                 "my-project",
                 "--span-id",
                 "sp_1",
@@ -860,7 +997,8 @@ class TestDeleteSpans:
             ],
         )
         assert result.exit_code == 0, result.output
-        assert "partial" in result.output.lower()
+        assert "Delete incomplete" in result.output
+        assert "Retry" in result.output
 
     def test_delete_with_space(
         self,
@@ -869,12 +1007,14 @@ class TestDeleteSpans:
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
         """--space is forwarded to the SDK."""
-        mock_client.spans.delete.return_value = None
+        mock_client.spans.delete_by_ids.return_value = _delete_response(
+            deleted=["sp_1"]
+        )
 
         result = cli_runner.invoke(
             app,
             [
-                "delete",
+                "delete-by-ids",
                 "my-project",
                 "--span-id",
                 "sp_1",
@@ -884,11 +1024,96 @@ class TestDeleteSpans:
             ],
         )
         assert result.exit_code == 0, result.output
-        mock_client.spans.delete.assert_called_once_with(
+        mock_client.spans.delete_by_ids.assert_called_once_with(
             project="my-project",
             span_ids=["sp_1"],
             space="sp_abc",
         )
+
+    def test_delete_whole_days(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """Date-only day flags are sent as midnight UTC."""
+        mock_client.spans.delete_by_time_range.return_value = _delete_response(
+            intervals=[(_JAN1, datetime(2026, 1, 9, tzinfo=timezone.utc))]
+        )
+
+        result = cli_runner.invoke(
+            app,
+            [
+                "delete-by-time-range",
+                "my-project",
+                "--start-time",
+                "2026-01-01",
+                "--end-time",
+                "2026-01-08",
+                "--space",
+                "sp_abc",
+                "--force",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        mock_client.spans.delete_by_time_range.assert_called_once_with(
+            project="my-project",
+            space="sp_abc",
+            start_time=_JAN1,
+            end_time=_JAN8,
+        )
+        output = " ".join(result.output.split())
+        assert (
+            "Deleted spans received from 2026-01-01T00:00:00+00:00 up to "
+            "2026-01-09T00:00:00+00:00"
+        ) in output
+
+    def test_delete_whole_days_without_interval_fails(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """A whole-day response with no deleted range is an API error."""
+        mock_client.spans.delete_by_time_range.return_value = _delete_response()
+
+        result = cli_runner.invoke(
+            app,
+            [
+                "delete-by-time-range",
+                "my-project",
+                "--start-time",
+                "2026-01-01",
+                "--end-time",
+                "2026-01-08",
+                "--force",
+            ],
+        )
+        assert result.exit_code == 4
+        assert "did not report a deleted range" in result.output
+
+    def test_delete_whole_days_confirmation_names_range(
+        self,
+        cli_runner: CliRunner,
+        mock_client: MagicMock,
+        patch_config_and_client: tuple[MagicMock, MagicMock],
+    ) -> None:
+        """The prompt names the range and 'n' deletes nothing."""
+        result = cli_runner.invoke(
+            app,
+            [
+                "delete-by-time-range",
+                "my-project",
+                "--start-time",
+                "2026-01-01",
+                "--end-time",
+                "2026-01-08",
+            ],
+            input="n\n",
+        )
+        assert result.exit_code == 0
+        assert "every span received" in result.output
+        mock_client.spans.delete_by_time_range.assert_not_called()
 
     def test_delete_sdk_error_exits_nonzero(
         self,
@@ -897,10 +1122,12 @@ class TestDeleteSpans:
         patch_config_and_client: tuple[MagicMock, MagicMock],
     ) -> None:
         """SDK exception surfaces as a non-zero exit code."""
-        mock_client.spans.delete.side_effect = RuntimeError("server error")
+        mock_client.spans.delete_by_ids.side_effect = RuntimeError(
+            "server error"
+        )
 
         result = cli_runner.invoke(
             app,
-            ["delete", "my-project", "--span-id", "sp_1", "--force"],
+            ["delete-by-ids", "my-project", "--span-id", "sp_1", "--force"],
         )
         assert result.exit_code != 0
